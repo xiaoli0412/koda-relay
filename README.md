@@ -2,7 +2,7 @@
 
 **在 Koda 里完成分镜和剪辑，由你选择生成素材的渠道。**
 
-Windows x64 · Rust 原生桌面 · 本机 stdio MCP · 中文 Skill · 2.0.0
+Windows x64 · Rust 原生桌面 · 本机 stdio MCP · 中文 Skill · 2.0.1
 
 默认图片链路为 **Koda → koda-relay → Magpie → PureAI / gpt-image-2**。桌面工具可以独立工作，也可以由 Koda 调用。无需先安装 ComfyUI 或视频模型。视频、配音和纯音乐初始停用，画面描述交给当前助手。
 
@@ -43,6 +43,7 @@ Relay 只控制经它发出的请求，不替换 Koda 原生按钮或后台任�
 | 更换渠道、配置模型、限制费用 | [配置与费用控制](docs/配置与费用控制.md) |
 | 理解代码、编译、扩展、打包 | [架构与维护](docs/架构与维护.md) |
 | 查看真实图片测试和本次验收边界 | [图片验证记录](docs/图片验证记录.md) |
+| 调整桌面视觉语言、组件或截图验收 | [UI 设计说明](docs/UI-DESIGN.md) |
 | 连接失败、预览过期、进度未知 | [故障排查](docs/故障排查.md) |
 | 调整助手操作流程 | [Skill](skills/koda-relay/SKILL.md) |
 

@@ -14,10 +14,12 @@ const DOCS: &[&str] = &[
     "docs/架构与维护.md",
     "docs/故障排查.md",
     "docs/图片验证记录.md",
+    "docs/UI-DESIGN.md",
     "skills/koda-relay/SKILL.md",
     "docs/ui/home.png",
     "docs/ui/channels.png",
     "docs/ui/history.png",
+    "docs/ui/help.png",
 ];
 fn copy_checked(root: &Path, dest: &Path, rel: &str, report: &mut String) -> Result<()> {
     let from = root.join(rel);
