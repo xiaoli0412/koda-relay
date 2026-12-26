@@ -126,11 +126,37 @@ fn route_geometry(available_width: f32) -> (f32, f32, f32, f32) {
     let offset = ((width - used) / 2.).max(0.);
     (width, gap, node_width, offset)
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RouteState {
+    RelayReady,
+    AssistantHandoff,
+    OfficialNative,
+    Disabled,
+    NeedsSetup,
+}
+fn route_state(provider: Provider, relay_ready: bool) -> RouteState {
+    match provider {
+        Provider::Assistant => RouteState::AssistantHandoff,
+        Provider::Official => RouteState::OfficialNative,
+        Provider::Disabled => RouteState::Disabled,
+        _ if relay_ready => RouteState::RelayReady,
+        _ => RouteState::NeedsSetup,
+    }
+}
+fn route_output(state: RouteState) -> (&'static str, &'static str) {
+    match state {
+        RouteState::AssistantHandoff => ("当前会话", "由当前助手继续 · Relay 不提交请求"),
+        RouteState::RelayReady => ("本机文件", "确认后保存 · 再带入 Koda"),
+        RouteState::OfficialNative => ("Koda 内执行", "原生报价 · 用户批准后执行"),
+        RouteState::Disabled => ("未执行", "渠道已停用 · 不会提交请求"),
+        RouteState::NeedsSetup => ("本机文件", "Relay 渠道待设置"),
+    }
+}
 /// Paints the selected local route. This is a configuration diagram, not a live health probe.
 fn route_map(
     ui: &mut egui::Ui,
     nodes: [(&str, &str, &str); 5],
-    configured: bool,
+    state: RouteState,
     full_model: &str,
 ) {
     let (width, gap, node_width, offset) = route_geometry(ui.available_width());
@@ -148,22 +174,34 @@ fn route_map(
         })
         .collect();
     let wire_y = height * 0.52;
+    let route_color = match state {
+        RouteState::RelayReady => MINT,
+        RouteState::AssistantHandoff | RouteState::OfficialNative => VIOLET,
+        RouteState::Disabled => SOFT,
+        RouteState::NeedsSetup => WARN,
+    };
     for pair in node_rects.windows(2) {
         let start = pair[0].left_top() + egui::vec2(node_width, wire_y);
         let end = pair[1].left_top() + egui::vec2(-4., wire_y);
-        painter.line_segment([start, end], egui::Stroke::new(1.5, RIM));
-        painter.circle_filled(start, 2.5, VIOLET);
+        painter.line_segment([start, end], egui::Stroke::new(1.5, route_color));
+        painter.circle_filled(start, 2.5, route_color);
         painter.line_segment(
             [end + egui::vec2(-5., -4.), end],
-            egui::Stroke::new(1.5, VIOLET),
+            egui::Stroke::new(1.5, route_color),
         );
         painter.line_segment(
             [end + egui::vec2(-5., 4.), end],
-            egui::Stroke::new(1.5, VIOLET),
+            egui::Stroke::new(1.5, route_color),
         );
     }
     for (i, (rect, (step, title, detail))) in node_rects.iter().zip(nodes).enumerate() {
-        let active = (1..=3).contains(&i);
+        let active = match state {
+            RouteState::RelayReady => (1..=3).contains(&i),
+            RouteState::AssistantHandoff => i <= 2,
+            RouteState::OfficialNative => (1..=3).contains(&i),
+            RouteState::Disabled => false,
+            RouteState::NeedsSetup => (0..=1).contains(&i),
+        };
         painter.rect_filled(*rect, 12., if active { CARD_HI } else { CARD });
         painter.rect_stroke(
             *rect,
@@ -181,7 +219,7 @@ fn route_map(
         painter.circle_filled(
             rect.left_top() + egui::vec2(14., 17.),
             3.5,
-            if configured { MINT } else { WARN },
+            if active { route_color } else { SOFT },
         );
         painter.text(
             rect.left_top() + egui::vec2(24., 10.),
@@ -743,7 +781,7 @@ impl RelayApp {
 
         let k = self.kind;
         let p = self.config.active(k);
-        let ready = self.config.check(k).is_ok();
+        let state = route_state(p, self.config.check(k).is_ok());
         let model = self.config.lane(k).model.trim();
         let (model_name, model_detail) = if p == Provider::Magpie {
             if let Some((family, id)) = model.split_once('/') {
@@ -754,18 +792,25 @@ impl RelayApp {
         } else {
             ("当前模型".to_owned(), short_model(model, 21))
         };
-        let gateway_name = if p == Provider::Magpie {
-            "Magpie"
-        } else {
-            p.label()
+        let gateway_name = match state {
+            RouteState::AssistantHandoff => "当前助手",
+            RouteState::OfficialNative => "Koda 官方",
+            RouteState::Disabled => "已停用",
+            _ if p == Provider::Magpie => "Magpie",
+            _ => p.label(),
         };
-        let gateway_detail = if p == Provider::Magpie && matches!(k, Kind::Image | Kind::Video) {
-            "本机 MCP · stdio"
-        } else if external(p) {
-            "按当前渠道配置"
-        } else {
-            "由 Koda 原生处理"
+        let gateway_detail = match state {
+            RouteState::AssistantHandoff => "当前会话 · 不经 Relay",
+            RouteState::RelayReady
+                if p == Provider::Magpie && matches!(k, Kind::Image | Kind::Video) =>
+            {
+                "本机 MCP · stdio"
+            }
+            RouteState::RelayReady => "按当前渠道配置",
+            RouteState::NeedsSetup if p == Provider::Disabled => "已停用",
+            RouteState::NeedsSetup => "渠道待设置",
         };
+        let (output_title, output_detail) = route_output(state);
 
         card().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -802,26 +847,37 @@ impl RelayApp {
                 });
             });
             ui.add_space(10.);
-            route_map(
-                ui,
-                [
+            let nodes = match state {
+                RouteState::AssistantHandoff => [
+                    ("01 / INPUT", "用户提供", "明确提供画面"),
+                    ("02 / ASSIST", "当前助手", "查看已提供内容"),
+                    ("03 / SESSION", "当前会话", "继续现有对话"),
+                    ("04 / RELAY", "不参与", "Relay 不读取或代发"),
+                    ("05 / OUTPUT", output_title, output_detail),
+                ],
+                RouteState::OfficialNative => [
+                    ("01 / INPUT", "提示词", "交给 Koda 原生"),
+                    ("02 / REVIEW", "Koda", "原生流程 · 用户确认"),
+                    ("03 / GATEWAY", gateway_name, gateway_detail),
+                    ("04 / MODEL", &model_name, &model_detail),
+                    ("05 / OUTPUT", output_title, output_detail),
+                ],
+                RouteState::Disabled => [
+                    ("01 / INPUT", "请求", "等待启用的渠道"),
+                    ("02 / REVIEW", "Koda Relay", "不会提交请求"),
+                    ("03 / GATEWAY", gateway_name, gateway_detail),
+                    ("04 / MODEL", &model_name, &model_detail),
+                    ("05 / OUTPUT", output_title, output_detail),
+                ],
+                RouteState::RelayReady | RouteState::NeedsSetup => [
                     ("01 / INPUT", "提示词", "Relay 本机草稿"),
                     ("02 / REVIEW", "Koda Relay", "预览 · 人工确认"),
                     ("03 / GATEWAY", gateway_name, gateway_detail),
                     ("04 / MODEL", &model_name, &model_detail),
-                    (
-                        "05 / OUTPUT",
-                        "本机文件",
-                        if ready {
-                            "确认后保存 · 再带入 Koda"
-                        } else {
-                            "需先完成渠道设置"
-                        },
-                    ),
+                    ("05 / OUTPUT", output_title, output_detail),
                 ],
-                ready,
-                model,
-            );
+            };
+            route_map(ui, nodes, state, model);
             ui.add_space(6.);
             ui.horizontal_wrapped(|ui| {
                 if !self.catalog[k.index()].is_empty() {
@@ -838,21 +894,42 @@ impl RelayApp {
                     );
                     hint(ui, format!("读到 {rows} 个模型 · 未生成"));
                 } else {
-                    hint(
-                        ui,
-                        "此工作区只处理从 Relay 发出的请求；Koda 内置生成按钮仍由 Koda 自己路由。",
-                    );
+                    let message = match state {
+                        RouteState::AssistantHandoff => {
+                            "当前助手路线已选定。请在当前助手会话中继续，Relay 不读取或修改对话，也不会代发请求。"
+                        }
+                        RouteState::OfficialNative => {
+                            "Koda 官方路线由 Koda 自己执行。先查看原生报价，再由用户明确批准。"
+                        }
+                        RouteState::Disabled => "此渠道已停用，不会提交或生成请求。",
+                        RouteState::NeedsSetup => "此工作区只处理从 Relay 发出的请求，请先完成渠道设置。",
+                        RouteState::RelayReady => {
+                            "此工作区只处理从 Relay 发出的请求；Koda 内置生成按钮仍由 Koda 自己路由。"
+                        }
+                    };
+                    hint(ui, message);
                 }
             });
         });
 
-        if self.config.check(k).is_err() {
-            ui.add_space(10.);
-            note(
-                ui,
-                false,
-                "当前路线还未配置完整。先到「渠道」完成设置，当前 Koda 对话不会被读取或改动。",
-            );
+        match state {
+            RouteState::AssistantHandoff => {
+                ui.add_space(10.);
+                note(
+                    ui,
+                    true,
+                    "已选择当前助手路线。请继续使用现有会话。Relay 不会读取、修改或代发对话，助手平台自身的计费规则仍适用。",
+                );
+            }
+            RouteState::NeedsSetup => {
+                ui.add_space(10.);
+                note(
+                    ui,
+                    false,
+                    "当前 Relay 路线还未配置完整。先到「渠道」完成设置，当前助手会话不会被读取或改动。",
+                );
+            }
+            RouteState::OfficialNative | RouteState::Disabled | RouteState::RelayReady => {}
         }
 
         if let Some(j) = self.unconfirmed() {
@@ -1646,7 +1723,8 @@ pub fn launch() -> Result<()> {
 
 #[cfg(test)]
 mod ui_text_tests {
-    use super::{route_geometry, short_model};
+    use super::{RouteState, route_geometry, route_output, route_state, short_model};
+    use crate::config::Provider;
 
     #[test]
     fn model_label_trims_and_preserves_unicode_boundaries() {
@@ -1671,6 +1749,37 @@ mod ui_text_tests {
             assert!(offset >= 0.);
             assert!(offset + used <= width + 0.05, "width={width}, used={used}");
         }
+    }
+
+    #[test]
+    fn assistant_route_is_a_manual_handoff_without_relay_configuration() {
+        assert_eq!(
+            route_state(Provider::Assistant, false),
+            RouteState::AssistantHandoff
+        );
+        assert_eq!(
+            route_output(RouteState::AssistantHandoff),
+            ("当前会话", "由当前助手继续 · Relay 不提交请求")
+        );
+    }
+
+    #[test]
+    fn route_states_keep_native_and_disabled_routes_explicit() {
+        assert_eq!(route_state(Provider::Magpie, true), RouteState::RelayReady);
+        assert_eq!(route_state(Provider::Magpie, false), RouteState::NeedsSetup);
+        assert_eq!(
+            route_state(Provider::Official, false),
+            RouteState::OfficialNative
+        );
+        assert_eq!(
+            route_output(RouteState::OfficialNative),
+            ("Koda 内执行", "原生报价 · 用户批准后执行")
+        );
+        assert_eq!(route_state(Provider::Disabled, false), RouteState::Disabled);
+        assert_eq!(
+            route_output(RouteState::Disabled),
+            ("未执行", "渠道已停用 · 不会提交请求")
+        );
     }
 }
 
