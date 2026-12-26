@@ -1,0 +1,36 @@
+[package]
+name = "koda-relay"
+version = "2.0.0"
+edition = "2024"
+rust-version = "1.92"
+publish = false
+description = "Local Rust media relay and Windows control panel for Koda and Magpie"
+default-run = "koda-relay"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+directories = "6"
+eframe = { version = "0.33.3", default-features = false, features = ["default_fonts", "glow", "accesskit"], optional = true }
+fs2 = "0.4"
+image = { version = "0.25", default-features = false, features = ["png","jpeg","webp"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking","native-tls","json"] }
+rfd = { version = "0.15", optional = true }
+sha2 = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+uuid = { version = "1", features=["v4","serde"] }
+windows-sys = {version="0.61",features=["Win32_Foundation","Win32_Security_Cryptography","Win32_UI_WindowsAndMessaging","Win32_System_Threading","Win32_System_LibraryLoader","Win32_System_Console","Win32_UI_HiDpi"]}
+zeroize = "1"
+
+[features]
+default = ["panel"]
+panel = ["dep:eframe","dep:rfd"]
+
+[profile.release]
+opt-level = 2
+debug = 0
+strip = "symbols"
+
