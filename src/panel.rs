@@ -16,7 +16,7 @@ use std::{
 };
 use uuid::Uuid;
 
-// Studio palette: graphite surfaces, warm signal accents and restrained aqua status.
+// Graphite surfaces with a restrained violet route accent and aqua success state.
 const BG: Color32 = Color32::from_rgb(12, 16, 21);
 const SIDEBAR: Color32 = Color32::from_rgb(9, 13, 18);
 const CARD: Color32 = Color32::from_rgb(18, 24, 31);
@@ -25,9 +25,9 @@ const RIM: Color32 = Color32::from_rgb(40, 51, 62);
 const TEXT: Color32 = Color32::from_rgb(239, 243, 246);
 const SOFT: Color32 = Color32::from_rgb(155, 168, 181);
 const MINT: Color32 = Color32::from_rgb(116, 224, 204);
-const WARM: Color32 = Color32::from_rgb(242, 177, 119);
+const VIOLET: Color32 = Color32::from_rgb(174, 164, 255);
 const WARN: Color32 = Color32::from_rgb(245, 190, 112);
-const INK: Color32 = Color32::from_rgb(31, 25, 19);
+const INK: Color32 = Color32::from_rgb(23, 22, 31);
 fn card() -> egui::Frame {
     egui::Frame::new()
         .inner_margin(20)
@@ -37,7 +37,7 @@ fn card() -> egui::Frame {
 }
 fn primary(label: &str) -> egui::Button<'_> {
     egui::Button::new(RichText::new(label).color(INK).strong())
-        .fill(WARM)
+        .fill(VIOLET)
         .corner_radius(10.)
         .min_size(Vec2::new(132., 40.))
 }
@@ -74,7 +74,7 @@ fn page_intro(ui: &mut egui::Ui, eyebrow: &str, title: &str, description: &str) 
             .size(11.)
             .strong()
             .monospace()
-            .color(WARM),
+            .color(VIOLET),
     );
     ui.add_space(4.);
     ui.heading(RichText::new(title).size(29.).strong().color(TEXT));
@@ -100,6 +100,112 @@ fn badge(ui: &mut egui::Ui, label: &str, color: Color32) {
             ui.label(RichText::new(label).size(11.).strong().color(color));
         });
 }
+fn short_model(value: &str, max: usize) -> String {
+    let value = value.trim();
+    if max == 0 {
+        String::new()
+    } else if value.chars().count() <= max {
+        value.to_owned()
+    } else {
+        let mut shortened: String = value.chars().take(max.saturating_sub(1)).collect();
+        shortened.push('…');
+        shortened
+    }
+}
+fn route_geometry(available_width: f32) -> (f32, f32, f32, f32) {
+    let width = available_width.max(520.);
+    let gap = if width < 640. {
+        8.
+    } else if width < 820. {
+        10.
+    } else {
+        13.
+    };
+    let node_width = ((width - gap * 4.) / 5.).clamp(92., 176.);
+    let used = node_width * 5. + gap * 4.;
+    let offset = ((width - used) / 2.).max(0.);
+    (width, gap, node_width, offset)
+}
+/// Paints the selected local route. This is a configuration diagram, not a live health probe.
+fn route_map(
+    ui: &mut egui::Ui,
+    nodes: [(&str, &str, &str); 5],
+    configured: bool,
+    full_model: &str,
+) {
+    let (width, gap, node_width, offset) = route_geometry(ui.available_width());
+    let height = 112.;
+    let (bounds, response) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
+    let bounds = bounds.translate(egui::vec2(offset, 0.));
+    response.on_hover_text(format!("当前选择的完整模型 ID：{full_model}"));
+    let painter = ui.painter();
+    let node_rects: Vec<_> = (0..5)
+        .map(|i| {
+            egui::Rect::from_min_size(
+                bounds.min + egui::vec2(i as f32 * (node_width + gap), 0.),
+                Vec2::new(node_width, height),
+            )
+        })
+        .collect();
+    let wire_y = height * 0.52;
+    for pair in node_rects.windows(2) {
+        let start = pair[0].left_top() + egui::vec2(node_width, wire_y);
+        let end = pair[1].left_top() + egui::vec2(-4., wire_y);
+        painter.line_segment([start, end], egui::Stroke::new(1.5, RIM));
+        painter.circle_filled(start, 2.5, VIOLET);
+        painter.line_segment(
+            [end + egui::vec2(-5., -4.), end],
+            egui::Stroke::new(1.5, VIOLET),
+        );
+        painter.line_segment(
+            [end + egui::vec2(-5., 4.), end],
+            egui::Stroke::new(1.5, VIOLET),
+        );
+    }
+    for (i, (rect, (step, title, detail))) in node_rects.iter().zip(nodes).enumerate() {
+        let active = (1..=3).contains(&i);
+        painter.rect_filled(*rect, 12., if active { CARD_HI } else { CARD });
+        painter.rect_stroke(
+            *rect,
+            12.,
+            egui::Stroke::new(
+                1.,
+                if active {
+                    RIM
+                } else {
+                    Color32::from_rgb(34, 42, 52)
+                },
+            ),
+            egui::StrokeKind::Inside,
+        );
+        painter.circle_filled(
+            rect.left_top() + egui::vec2(14., 17.),
+            3.5,
+            if configured { MINT } else { WARN },
+        );
+        painter.text(
+            rect.left_top() + egui::vec2(24., 10.),
+            egui::Align2::LEFT_TOP,
+            step,
+            egui::FontId::monospace(9.),
+            SOFT,
+        );
+        painter.text(
+            rect.left_top() + egui::vec2(13., 36.),
+            egui::Align2::LEFT_TOP,
+            title,
+            egui::FontId::proportional(13.),
+            if i == 1 { VIOLET } else { TEXT },
+        );
+        let detail = painter.layout(
+            detail.to_owned(),
+            egui::FontId::proportional(10.5),
+            SOFT,
+            (node_width - 26.).max(12.),
+        );
+        painter.galley(rect.left_top() + egui::vec2(13., 63.), detail, SOFT);
+    }
+}
 fn nav_row(ui: &mut egui::Ui, code: &str, title: &str, active: bool) -> bool {
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 48.), egui::Sense::click());
@@ -115,10 +221,10 @@ fn nav_row(ui: &mut egui::Ui, code: &str, title: &str, active: bool) -> bool {
         painter.rect_filled(
             egui::Rect::from_min_size(rect.min + egui::vec2(0., 11.), Vec2::new(3., 26.)),
             2.,
-            WARM,
+            VIOLET,
         );
     }
-    let code_color = if active { WARM } else { SOFT };
+    let code_color = if active { VIOLET } else { SOFT };
     painter.text(
         rect.left_center() + egui::vec2(16., 0.),
         egui::Align2::LEFT_CENTER,
@@ -174,17 +280,17 @@ fn style(ctx: &egui::Context) {
         s.visuals.widgets.hovered.bg_fill = Color32::from_rgb(42, 54, 66);
         s.visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(42, 54, 66);
         s.visuals.widgets.hovered.fg_stroke.color = TEXT;
-        s.visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, WARM);
+        s.visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, VIOLET);
         s.visuals.widgets.active.bg_fill = Color32::from_rgb(49, 62, 73);
         s.visuals.widgets.active.fg_stroke.color = TEXT;
-        s.visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, WARM);
+        s.visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, VIOLET);
         s.visuals.widgets.open.bg_fill = CARD_HI;
         s.visuals.widgets.open.fg_stroke.color = TEXT;
         s.visuals.widgets.open.bg_stroke = egui::Stroke::new(1.0_f32, RIM);
         s.visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, RIM);
-        s.visuals.selection.bg_fill = Color32::from_rgb(73, 51, 36);
-        s.visuals.selection.stroke.color = WARM;
-        s.visuals.hyperlink_color = WARM;
+        s.visuals.selection.bg_fill = Color32::from_rgb(47, 42, 76);
+        s.visuals.selection.stroke.color = VIOLET;
+        s.visuals.hyperlink_color = VIOLET;
         s.spacing.item_spacing = Vec2::new(9., 10.);
         s.spacing.button_padding = Vec2::new(14., 9.);
         s.spacing.interact_size.y = 36.;
@@ -480,7 +586,7 @@ impl RelayApp {
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(43.), egui::Sense::hover());
             let painter = ui.painter_at(rect);
-            painter.rect_filled(rect, 13., WARM);
+            painter.rect_filled(rect, 13., VIOLET);
             painter.circle_filled(rect.center(), 13., Color32::from_rgb(34, 31, 28));
             for i in [0., 1.] {
                 let o = rect.left_top() + egui::vec2(10. + i * 10., 12.);
@@ -619,26 +725,144 @@ impl RelayApp {
     fn home(&mut self, ui: &mut egui::Ui) {
         page_intro(
             ui,
-            "MEDIA STUDIO  /  01",
+            "KODA RELAY  /  PERSONAL MEDIA",
             "创作台",
-            "把个人渠道接进工作流。先核对参数，再决定是否提交。",
+            "先看清请求走向，再编辑内容。预览只在本机整理参数。",
         );
         if self.config.official {
             note(
                 ui,
                 false,
-                "Relay 已暂停个人渠道。需要官方生成时，请在 Koda 内查看积分报价并单独批准。",
+                "Relay 已暂停个人渠道。Koda 内置生成仍由 Koda 自己处理，请在原界面查看积分并单独批准。",
             );
-            self.local_image(ui);
+            egui::CollapsingHeader::new("检查已有本机图片")
+                .default_open(false)
+                .show(ui, |ui| self.local_image(ui));
             return;
         }
+
+        let k = self.kind;
+        let p = self.config.active(k);
+        let ready = self.config.check(k).is_ok();
+        let model = self.config.lane(k).model.trim();
+        let (model_name, model_detail) = if p == Provider::Magpie {
+            if let Some((family, id)) = model.split_once('/') {
+                (family.to_owned(), short_model(id, 21))
+            } else {
+                ("Magpie 模型".to_owned(), short_model(model, 21))
+            }
+        } else {
+            ("当前模型".to_owned(), short_model(model, 21))
+        };
+        let gateway_name = if p == Provider::Magpie {
+            "Magpie"
+        } else {
+            p.label()
+        };
+        let gateway_detail = if p == Provider::Magpie && matches!(k, Kind::Image | Kind::Video) {
+            "本机 MCP · stdio"
+        } else if external(p) {
+            "按当前渠道配置"
+        } else {
+            "由 Koda 原生处理"
+        };
+
+        card().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("请求路径").size(16.).strong().color(TEXT));
+                    hint(
+                        ui,
+                        "所选配置路径 · 状态点只表示本地设置完整，不代表在线或账单状态",
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let can_probe = !self.dirty()
+                        && self.worker.is_none()
+                        && p == Provider::Magpie
+                        && matches!(k, Kind::Image | Kind::Video)
+                        && ready;
+                    if ui
+                        .add_enabled(
+                            can_probe,
+                            egui::Button::new("只读检查模型目录").corner_radius(9.),
+                        )
+                        .on_hover_text("仅连接 Magpie 媒体 MCP 并读取模型列表，不提交生成。")
+                        .clicked()
+                    {
+                        self.fetch(k);
+                    }
+                    if ui
+                        .add(egui::Button::new("编辑渠道").corner_radius(9.))
+                        .clicked()
+                    {
+                        self.navigate(Page::Channels)
+                    }
+                });
+            });
+            ui.add_space(10.);
+            route_map(
+                ui,
+                [
+                    ("01 / INPUT", "提示词", "Relay 本机草稿"),
+                    ("02 / REVIEW", "Koda Relay", "预览 · 人工确认"),
+                    ("03 / GATEWAY", gateway_name, gateway_detail),
+                    ("04 / MODEL", &model_name, &model_detail),
+                    (
+                        "05 / OUTPUT",
+                        "本机文件",
+                        if ready {
+                            "确认后保存 · 再带入 Koda"
+                        } else {
+                            "需先完成渠道设置"
+                        },
+                    ),
+                ],
+                ready,
+                model,
+            );
+            ui.add_space(6.);
+            ui.horizontal_wrapped(|ui| {
+                if !self.catalog[k.index()].is_empty() {
+                    let rows = self.catalog[k.index()].len();
+                    let found = self.catalog[k.index()].iter().any(|v| v == model);
+                    badge(
+                        ui,
+                        if found {
+                            "模型目录已核对"
+                        } else {
+                            "目录中未找到所选模型"
+                        },
+                        if found { MINT } else { WARN },
+                    );
+                    hint(ui, format!("读到 {rows} 个模型 · 未生成"));
+                } else {
+                    hint(
+                        ui,
+                        "此工作区只处理从 Relay 发出的请求；Koda 内置生成按钮仍由 Koda 自己路由。",
+                    );
+                }
+            });
+        });
+
+        if self.config.check(k).is_err() {
+            ui.add_space(10.);
+            note(
+                ui,
+                false,
+                "当前路线还未配置完整。先到「渠道」完成设置，当前 Koda 对话不会被读取或改动。",
+            );
+        }
+
         if let Some(j) = self.unconfirmed() {
             let id = j.ticket;
+            ui.add_space(10.);
             note(
                 ui,
                 false,
                 &format!(
-                    "还有未核对的任务   {} · {} · {}",
+                    "有一笔尚未核对的任务   {} · {} · {}",
                     j.kind.label(),
                     j.model,
                     j.state.label()
@@ -646,7 +870,7 @@ impl RelayApp {
             );
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .add_enabled(!self.dirty(), egui::Button::new("核对原任务"))
+                    .add_enabled(!self.dirty(), egui::Button::new("查询原任务"))
                     .clicked()
                 {
                     self.query(id)
@@ -659,21 +883,23 @@ impl RelayApp {
                 }
             });
         }
+
+        ui.add_space(14.);
         ui.horizontal_wrapped(|ui| {
-            for (index, k) in Kind::ALL.into_iter().enumerate() {
-                let label = format!("0{}   {}", index + 1, k.label());
-                let active = self.kind == k;
+            for (index, kind) in Kind::ALL.into_iter().enumerate() {
+                let active = self.kind == kind;
+                let label = format!("{:02}  {}", index + 1, kind.label());
                 let control = egui::Button::new(RichText::new(label).strong().color(if active {
                     TEXT
                 } else {
                     SOFT
                 }))
-                .fill(if active { CARD_HI } else { CARD })
-                .stroke((1., if active { WARM } else { RIM }))
-                .corner_radius(10.)
-                .min_size(Vec2::new(130., 40.));
+                .fill(if active { CARD_HI } else { BG })
+                .stroke((1., if active { VIOLET } else { RIM }))
+                .corner_radius(9.)
+                .min_size(Vec2::new(112., 37.));
                 if ui.add(control).clicked() && !active {
-                    self.kind = k;
+                    self.kind = kind;
                     self.preview = None;
                     self.notice = None;
                 }
@@ -681,66 +907,35 @@ impl RelayApp {
         });
         let k = self.kind;
         let p = self.config.active(k);
-        let ready = self.config.check(k);
+        let ready = self.config.check(k).is_ok();
+        ui.add_space(9.);
         card().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new(format!("{}  /  {}", k.label(), p.label()))
-                            .size(17.)
-                            .strong()
-                            .color(TEXT),
-                    );
-                    if external(p) {
-                        hint(ui, self.config.lane(k).model.trim());
-                    }
-                });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    badge(
-                        ui,
-                        if p == Provider::Magpie {
-                            "MAGPIE GATEWAY"
-                        } else {
-                            "CUSTOM CHANNEL"
-                        },
-                        if p == Provider::Magpie { MINT } else { WARM },
-                    );
-                    if ui
-                        .add(egui::Button::new("调整路线").corner_radius(9.))
-                        .clicked()
-                    {
-                        self.navigate(Page::Channels)
-                    }
-                });
+                ui.label(RichText::new("请求内容").size(17.).strong().color(TEXT));
+                badge(ui, p.label(), if ready { MINT } else { WARN });
+                if external(p) {
+                    hint(ui, short_model(self.config.lane(k).model.trim(), 38));
+                }
             });
-            if let Err(e) = ready {
-                hint(ui, e.to_string());
-                return;
-            }
-            if p == Provider::Magpie && matches!(k, Kind::Image | Kind::Video) {
-                hint(ui, "使用喜鹊现有授权 · 费用以选定上游为准");
-            } else {
-                hint(ui, self.config.endpoint(k));
-            }
-            ui.add_space(8.);
-            ui.separator();
+            ui.add_space(9.);
             let draft = &mut self.drafts[k.index()];
             let previous = draft.clone();
             let placeholder = match k {
-                Kind::Image => "描述画面主体、环境和光线。可选择一张已授权的参考图。",
-                Kind::Video => "描述镜头、运动和主体。",
-                Kind::Describe => "选择一张本机图片，说明需要分析的内容。",
+                Kind::Image => "描述主体、场景、构图和光线。可选择一张已授权的参考图。",
+                Kind::Video => "描述主体、镜头运动、节奏和画面变化。",
+                Kind::Describe => "选择一张本机图片，并说明你希望了解什么。",
                 Kind::Speech => "输入要朗读的文字。",
-                Kind::Music => "描述原创纯音乐的情绪、速度与乐器。",
+                Kind::Music => "描述原创音乐的情绪、速度、编制与动态。",
             };
             ui.add(
                 TextEdit::multiline(&mut draft.text)
-                    .desired_rows(5)
-                    .margin(egui::Margin::same(14))
+                    .desired_rows(4)
+                    .margin(egui::Margin::same(13))
                     .desired_width(f32::INFINITY)
                     .hint_text(placeholder),
             );
+            ui.add_space(6.);
             ui.horizontal_wrapped(|ui| {
                 let allow_pic = matches!(
                     (k, p),
@@ -750,7 +945,7 @@ impl RelayApp {
                 );
                 if allow_pic
                     && ui
-                        .add(egui::Button::new("＋  选择参考图").corner_radius(9.))
+                        .add(egui::Button::new("＋ 参考图").corner_radius(8.))
                         .clicked()
                     && let Some(path) = pick_image()
                 {
@@ -797,7 +992,10 @@ impl RelayApp {
             if previous != *draft {
                 self.preview = None;
             }
-            let disabled = self.dirty()
+            ui.add_space(8.);
+            ui.separator();
+            let disabled = !ready
+                || self.dirty()
                 || self.worker.is_some()
                 || (self.unconfirmed().is_some() && !self.checked_previous);
             if let Some((_, summary)) = &self.preview {
@@ -809,24 +1007,26 @@ impl RelayApp {
                     if ui.button("取消预览").clicked() {
                         self.preview = None;
                     }
-                    hint(ui, "提交可能收费，下一步仍需确认。");
+                    hint(ui, "提交可能产生费用，仍需逐项核对并确认。");
                 });
             } else {
                 ui.horizontal_wrapped(|ui| {
                     let valid = !self.drafts[k.index()].text.trim().is_empty();
                     if ui
-                        .add_enabled(!disabled && valid, primary("预览参数"))
+                        .add_enabled(!disabled && valid, primary("本机预览参数"))
                         .clicked()
                     {
                         self.preview()
                     }
-                    hint(ui, "在本机核对，不下单、不上传。");
+                    hint(ui, "此步只检查请求，不创建上游任务。");
                 });
             }
         });
+
+        ui.add_space(10.);
         ui.horizontal_wrapped(|ui| {
             hint(ui, format!("输出目录  ·  {}", self.config.output.display()));
-            if self.config.output.is_dir() && ui.small_button("打开文件夹").clicked() {
+            if self.config.output.is_dir() && ui.small_button("打开输出目录").clicked() {
                 self.reveal(self.config.output.clone());
             }
         });
@@ -836,25 +1036,18 @@ impl RelayApp {
             .find(|j| j.state == State::Saved)
             .cloned()
         {
-            egui::Frame::new()
-                .fill(CARD)
-                .corner_radius(11)
-                .inner_margin(egui::Margin::symmetric(14, 10))
-                .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        badge(ui, "最近完成", MINT);
-                        ui.label(format!("{}  ·  {}", recent.kind.label(), recent.detail));
-                        if ui
-                            .add(egui::Button::new("显示文件").corner_radius(8.))
-                            .clicked()
-                        {
-                            self.reveal(recent.path);
-                        }
-                    });
-                });
+            ui.horizontal_wrapped(|ui| {
+                badge(ui, "最近完成", MINT);
+                ui.label(format!("{} · {}", recent.kind.label(), recent.detail));
+                if ui.small_button("显示文件").clicked() {
+                    self.reveal(recent.path);
+                }
+            });
         }
         if k == Kind::Image {
-            self.local_image(ui);
+            egui::CollapsingHeader::new("检查已有本机图片")
+                .default_open(false)
+                .show(ui, |ui| self.local_image(ui));
         }
     }
     fn reveal(&mut self, path: PathBuf) {
@@ -899,7 +1092,7 @@ impl RelayApp {
                     );
                     card().show(ui, |ui| {
                         ui.set_min_width(230.);
-                        ui.label(RichText::new("文件信息").size(12.).strong().color(WARM));
+                        ui.label(RichText::new("文件信息").size(12.).strong().color(VIOLET));
                         ui.add_space(6.);
                         ui.label(
                             RichText::new(path.file_name().unwrap_or_default().to_string_lossy())
@@ -963,7 +1156,7 @@ impl RelayApp {
                         .strong(),
                 )
                 .fill(if active { CARD_HI } else { BG })
-                .stroke((1., if active { WARM } else { RIM }))
+                .stroke((1., if active { VIOLET } else { RIM }))
                 .corner_radius(9.)
                 .min_size(Vec2::new(116., 38.));
                 if ui.add(control).clicked() {
@@ -984,7 +1177,7 @@ impl RelayApp {
                             .size(10.)
                             .strong()
                             .monospace()
-                            .color(WARM),
+                            .color(VIOLET),
                     );
                     ui.heading(k.label());
                 });
@@ -1268,7 +1461,7 @@ impl RelayApp {
                 let cli=exe.with_file_name("koda-relay.exe");
                 egui::Frame::new().fill(CARD_HI).corner_radius(9.).inner_margin(egui::Margin::symmetric(12, 10)).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    ui.label(RichText::new("COMMAND PATH").size(10.).strong().monospace().color(WARM));
+                    ui.label(RichText::new("COMMAND PATH").size(10.).strong().monospace().color(VIOLET));
                     ui.label(egui::RichText::new(cli.display().to_string()).color(TEXT).monospace());
                 });
                 ui.add_space(8.);
@@ -1302,7 +1495,7 @@ impl RelayApp {
             card().show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("›").size(20.).strong().color(WARM));
+                    ui.label(RichText::new("›").size(20.).strong().color(VIOLET));
                     ui.heading(title);
                 });
                 hint(ui, body);
@@ -1449,6 +1642,36 @@ pub fn launch() -> Result<()> {
     )
     .map_err(|e| anyhow::anyhow!(e.to_string()))
     .context("本机面板启动失败")
+}
+
+#[cfg(test)]
+mod ui_text_tests {
+    use super::{route_geometry, short_model};
+
+    #[test]
+    fn model_label_trims_and_preserves_unicode_boundaries() {
+        assert_eq!(short_model("  图像模型  ", 8), "图像模型");
+        assert_eq!(short_model("图像模型-高清", 5), "图像模型…");
+    }
+
+    #[test]
+    fn model_label_respects_zero_and_single_character_limits() {
+        assert_eq!(short_model("model", 0), "");
+        assert_eq!(short_model("model", 1), "…");
+        assert_eq!(short_model("m", 1), "m");
+    }
+
+    #[test]
+    fn route_nodes_stay_inside_the_diagram_at_common_widths() {
+        for available in [0., 520., 600., 639., 640., 720., 819., 820., 932., 1200.] {
+            let (width, gap, node_width, offset) = route_geometry(available);
+            let used = node_width * 5. + gap * 4.;
+            assert!(width >= 520.);
+            assert!(node_width >= 92. && node_width <= 176.);
+            assert!(offset >= 0.);
+            assert!(offset + used <= width + 0.05, "width={width}, used={used}");
+        }
+    }
 }
 
 // 仅用于 debug 示例。读取的是内存中的演示配置，不访问用户的历史或密钥。

@@ -6,7 +6,9 @@ Windows x64 · Rust 原生桌面 · 本机 stdio MCP · 中文 Skill · 2.0.1
 
 默认图片链路为 **Koda → koda-relay → Magpie → PureAI / gpt-image-2**。桌面工具可以独立工作，也可以由 Koda 调用。无需先安装 ComfyUI 或视频模型。视频、配音和纯音乐初始停用，画面描述交给当前助手。
 
-![Koda Relay 创作台，演示路径仅用于界面检查](docs/ui/home.png)
+![Koda Relay 创作台旧版基线截图，尚未反映当前源码中的五阶段请求路径](docs/ui/home.png)
+
+当前源码首页用五阶段图展示提示词、人工审核、网关、模型与本地输出。它表示所选配置路径，不代表实时连通或费用状态。完整链路和原生 Koda 路径边界见[架构说明](docs/架构与维护.md#可视化请求链路)。旧版截图尚未更新，细节见[UI 设计说明](docs/UI-DESIGN.md)。
 
 ## 先做一次不下单的检查
 
