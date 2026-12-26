@@ -139,6 +139,10 @@ impl Gateway {
                     .into_iter()
                     .flatten()
                     .filter_map(Value::as_str)
+                    .filter(|s| {
+                        !s.trim().is_empty() && s.len() <= 200 && !s.contains(char::is_control)
+                    })
+                    .take(1000)
                     .map(str::to_owned)
                     .collect()
             };
@@ -155,9 +159,22 @@ impl Gateway {
         );
         Ok(list)
     }
-    pub fn generate(&mut self, config: &Config, request: &Input, path: &Path) -> Result<Value> {
+    pub(crate) fn generate(
+        &mut self,
+        config: &Config,
+        request: &Input,
+        path: &Path,
+    ) -> Result<Value> {
+        let args = Self::arguments(config, request, path, self.catalog()?)?;
+        self.call("tools/call", args, 360)
+    }
+    // 只使用这次实时读取的目录，拒绝网关将未识别的模型回退至默认模型。
+    fn arguments(config: &Config, request: &Input, path: &Path, list: Catalog) -> Result<Value> {
+        ensure!(
+            config.active(request.kind) == crate::config::Provider::Magpie,
+            "当前未选择喜鹊。"
+        );
         let model = &config.lane(request.kind).model;
-        let list = self.catalog()?;
         let (name, choices) = match request.kind {
             Kind::Image => ("generate_image", list.images),
             Kind::Video => ("generate_video", list.videos),
@@ -189,15 +206,23 @@ impl Gateway {
             }
             _ => unreachable!(),
         }
-        self.call("tools/call", json!({"name":name,"arguments":args}), 360)
+        Ok(json!({"name":name,"arguments":args}))
     }
-    pub fn poll(&mut self, id: &str) -> Result<Value> {
+    pub(crate) fn poll(&mut self, id: &str) -> Result<Value> {
+        ensure!(valid_id(id), "喜鹊任务号格式异常，已停止查询。");
         self.call(
             "tools/call",
             json!({"name":"generation_result","arguments":{"id":id}}),
             110,
         )
     }
+}
+fn valid_id(id: &str) -> bool {
+    (1..=192).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b':'))
+        && !id.contains("..")
 }
 impl Drop for Gateway {
     fn drop(&mut self) {
@@ -217,6 +242,7 @@ pub fn task_id(reply: &Value) -> Option<String> {
         ["id", "job_id", "task_id", "generation_id", "generationId"]
             .iter()
             .find_map(|k| o[*k].as_str())
+            .filter(|id| valid_id(id))
             .map(str::to_owned)
     };
     if let Some(id) = id_of(&reply["structuredContent"]) {
@@ -250,7 +276,11 @@ pub fn task_id(reply: &Value) -> Option<String> {
                     | "taskid"
                     | "generation_result"
             ) && (3..=192).contains(&b.len())
-                && !matches!(b, "with" | "the" | "for" | "use" | "call" | "this")
+                && valid_id(b)
+                && !matches!(
+                    b,
+                    "with" | "the" | "for" | "use" | "call" | "this" | "http" | "https"
+                )
             {
                 return Some(b.into());
             }
@@ -276,5 +306,31 @@ mod tests {
             Some("job-9")
         );
         assert!(task_id(&json!({"content":[]})).is_none());
+        assert!(
+            task_id(&json!({"structuredContent":{"id":"https://example.org/key?x=a"}})).is_none()
+        );
+    }
+    #[test]
+    fn pinned_model_and_single_picture_only() {
+        let mut c = Config::defaults(std::env::temp_dir());
+        let mut i = Input::new(Kind::Image);
+        i.text = "contract test".into();
+        i.size = "1024x1024".into();
+        i.quality = "low".into();
+        i.image = Some(std::env::temp_dir().join("example.png"));
+        let file = c.output.join("check.png");
+        let mut list = Catalog::default();
+        list.images.push("other/default".into());
+        assert!(Gateway::arguments(&c, &i, &file, list.clone()).is_err());
+        list.images.push("pureai/gpt-image-2".into());
+        let args = Gateway::arguments(&c, &i, &file, list.clone()).unwrap();
+        assert_eq!(args["name"], "generate_image");
+        assert_eq!(
+            args["arguments"],
+            json!({"model":"pureai/gpt-image-2","n":1,"prompt":i.text,
+            "size":i.size,"quality":"low","path":file,"reference_images":[i.image]})
+        );
+        c.official = true;
+        assert!(Gateway::arguments(&c, &i, &file, list).is_err());
     }
 }

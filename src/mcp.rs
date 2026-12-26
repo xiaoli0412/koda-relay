@@ -26,6 +26,12 @@ fn tools() -> Value {
             &[]
         ),
         tool(
+            "koda_models",
+            "只读查询喜鹊媒体模型。不会提交、上传、改变当前模型或尝试其他服务。",
+            json!({}),
+            &[]
+        ),
+        tool(
             "koda_settings",
             "用户明确要求切换时，打开本机渠道面板。由用户保存后查询新状态。不要索要密钥。",
             json!({}),
@@ -58,15 +64,16 @@ fn tools() -> Value {
         )
     ])
 }
-fn approve(c: &Config, i: &Input) -> bool {
+pub(crate) fn approve(c: &Config, i: &Input) -> bool {
     let k = i.kind;
     let text = format!(
-        "{}  ·  {}\n{}  /  {}\n{}\n上传图片：{}\n\n{}\n\n渠道可能收费。只提交本次任务？取消不会切换渠道。",
+        "{}  ·  {}\n{}  /  {}\n{}\n输出目录　{}\n上传图片　{}\n\n{}\n\n渠道可能收费。只提交本次任务？取消不会切换渠道。",
         k.label(),
         i.spec(c),
         c.active(k).label(),
         c.lane(k).model,
         c.endpoint(k),
+        c.output.display(),
         i.image
             .as_ref()
             .map(|v| v.display().to_string())
@@ -96,13 +103,31 @@ fn approve(c: &Config, i: &Input) -> bool {
 }
 fn call(s: &Store, name: &str, mut args: Value) -> Result<Value> {
     let c = s.load()?;
+    if name != "koda_create" && name != "koda_check" {
+        ensure!(
+            args.is_null() || args.as_object().is_some_and(|m| m.is_empty()),
+            "此工具不接收额外参数。"
+        );
+    }
     match name {
         "koda_routes" => Ok(cli::status(s, &c)),
+        "koda_models" => {
+            ensure!(!c.official, "已切到 Koda 官方，请先切回个人渠道。");
+            let media = crate::magpie::Gateway::connect()?.catalog()?;
+            Ok(
+                json!({"provider":"magpie","submitted":false,"images":media.images,"videos":media.videos,"poll":media.poll}),
+            )
+        }
         "koda_settings" => {
             cli::open_panel()?;
             Ok(json!({"opened":true,"next":"等用户保存后再读渠道。"}))
         }
         "koda_check" => {
+            ensure!(
+                args.as_object()
+                    .is_some_and(|m| m.len() == 1 && m.contains_key("ticket")),
+                "只接受原任务号。"
+            );
             Ok(task::query(s, &c, serde_json::from_value(args["ticket"].take())?)?.public())
         }
         "koda_history" => Ok(Value::Array(
@@ -125,12 +150,20 @@ fn call(s: &Store, name: &str, mut args: Value) -> Result<Value> {
             let i: Input = serde_json::from_value(args)
                 .map_err(|_| anyhow::anyhow!("请检查类型、文字及其他输入参数。"))?;
             if preview {
+                ensure!(
+                    ticket.is_none(),
+                    "预览无需传入旧票据。查询请使用 koda_check。"
+                );
                 return task::preview(s, &c, &i);
             }
             let ticket = ticket.context("请先预览，并在提交时传入同一个 ticket。")?;
             if let Ok(job) = task::Job::load(s, ticket) {
-                return Ok(job.public());
+                let mut result = job.public();
+                result["replayed"] = json!(true);
+                result["submitted"] = json!(false);
+                return Ok(result);
             }
+            task::ticket_matches(s, &c, &i, ticket)?;
             if !approve(&c, &i) {
                 return Ok(json!({"state":"cancelled","submitted":false}));
             }
@@ -144,10 +177,15 @@ fn rpc(s: &Store, req: &Value) -> Option<Value> {
     let p = &req["params"];
     let payload = match req["method"].as_str()? {
         "initialize" => {
-            let v = match p["protocolVersion"].as_str() {
-                Some(t @ ("2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25")) => t,
-                _ => "2025-11-25",
-            };
+            let v = p["protocolVersion"]
+                .as_str()
+                .filter(|s| {
+                    matches!(
+                        *s,
+                        "2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25"
+                    )
+                })
+                .unwrap_or("2025-11-25");
             json!({"protocolVersion":v,"capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"koda-relay","version":env!("CARGO_PKG_VERSION")}})
         }
         "ping" => json!({}),
@@ -219,6 +257,47 @@ mod tests {
         ] {
             assert!(call(&s, "koda_create", arg).is_err())
         }
-        assert_eq!(tools().as_array().unwrap().len(), 5);
+        assert_eq!(tools().as_array().unwrap().len(), 6);
+    }
+    #[test]
+    fn handshake_and_invalid_submission_are_offline() {
+        let d = tempfile::tempdir().unwrap();
+        let s = Store {
+            root: d.path().join("relay"),
+            output: d.path().into(),
+        };
+        for v in ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"] {
+            let resp = rpc(
+                &s,
+                &json!({"id":1,"method":"initialize","params":{"protocolVersion":v}}),
+            )
+            .unwrap();
+            assert_eq!(resp["result"]["protocolVersion"], v);
+        }
+        let list = rpc(&s, &json!({"id":2,"method":"tools/list"})).unwrap();
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 6);
+        assert!(call(&s, "koda_routes", json!({"key":"no"})).is_err());
+        let plan = call(&s, "koda_create", json!({"kind":"image","text":"private"})).unwrap();
+        assert_eq!(plan["state"], "preview");
+        assert!(!plan.to_string().contains("private"));
+        let wrong = json!({"kind":"image","text":"edited","preview":false,"ticket":plan["ticket"]});
+        assert!(call(&s, "koda_create", wrong).is_err());
+        assert!(task::history(&s).unwrap().is_empty());
+    }
+    #[test]
+    fn public_routes_do_not_include_keys() {
+        let d = tempfile::tempdir().unwrap();
+        let s = Store {
+            root: d.path().join("data"),
+            output: d.path().into(),
+        };
+        let mut cfg = s.load().unwrap();
+        cfg.pure = "fake-credential-for-test".into();
+        cfg.lanes[0].select(Kind::Image, crate::config::Provider::PureAi);
+        s.save(&mut cfg).unwrap();
+        let routes = call(&s, "koda_routes", json!({})).unwrap();
+        assert!(!routes.to_string().contains(&cfg.pure));
+        assert_eq!(routes["automatic_fallback"], false);
+        assert_eq!(routes["routes"]["image"]["model"], "gpt-image-2");
     }
 }

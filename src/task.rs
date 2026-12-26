@@ -1,7 +1,7 @@
 //! Paid work has exactly one submission path. A job is reserved before network I/O.
 //! A timeout is an unknown outcome, not permission to submit again.
 use crate::{
-    config::{Config, Kind, Provider, Store, atomic},
+    config::{Config, Kind, Provider, Store, atomic, local_path},
     magpie::{self, Gateway},
     web,
 };
@@ -18,7 +18,7 @@ use std::{
 };
 use uuid::Uuid;
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Input {
     pub kind: Kind,
@@ -55,18 +55,32 @@ impl Input {
             "请输入 1–6000 个字符。"
         );
         let p = c.active(self.kind);
+        if self.kind == Kind::Music {
+            ensure!(
+                self.text.chars().count() <= 2000,
+                "纯音乐描述最多 2000 字符。"
+            );
+        }
+        if !matches!(self.kind, Kind::Image | Kind::Video) {
+            ensure!(self.size.is_empty(), "该类型无需设置画幅。");
+        }
+        if self.kind != Kind::Image || p == Provider::Agnes {
+            ensure!(self.quality.is_empty(), "该通道不支持此质量参数。");
+        }
         if let Some(path) = &self.image {
-            ensure!(self.kind != Kind::Speech, "配音只接受文本。");
+            ensure!(
+                !matches!(self.kind, Kind::Speech | Kind::Music),
+                "声音通道只接受文本。"
+            );
+            ensure!(
+                self.kind != Kind::Video || p != Provider::Agnes,
+                "Agnes 首帧需要公开 URL。为避免公开上传，请用 Magpie 提交本机首帧。"
+            );
             ensure!(
                 self.kind != Kind::Image || matches!(p, Provider::Magpie | Provider::Agnes),
                 "直连文生图不接受参考图。请切换到喜鹊或 Agnes。"
             );
-            ensure!(
-                path.is_absolute()
-                    && !path.to_string_lossy().starts_with(r"\\")
-                    && !path.to_string_lossy().chars().skip(2).any(|ch| ch == ':'),
-                "参考图应为本机文件。"
-            );
+            local_path(path)?;
             ensure!(
                 path.is_file() && !path.is_symlink() && path.metadata()?.len() <= 12 * 1024 * 1024,
                 "参考图需为本机普通文件，最大 12 MB。"
@@ -113,7 +127,12 @@ impl Input {
     }
     pub fn spec(&self, c: &Config) -> String {
         let size = if self.size.is_empty() {
-            "默认尺寸"
+            match (self.kind, c.active(self.kind)) {
+                (Kind::Image, Provider::Agnes) => "1:1",
+                (Kind::Image, Provider::PureAi | Provider::Compatible) => "1024x1024",
+                (Kind::Video, Provider::Agnes) => "16:9",
+                _ => "渠道默认尺寸",
+            }
         } else {
             &self.size
         };
@@ -135,6 +154,7 @@ impl Input {
                 c.lane(self.kind).voice
             ),
             Kind::Describe => "1 张图片 · 单帧".into(),
+            Kind::Music => "1 段原创纯音乐 · MP3 · 时长由模型决定".into(),
         }
     }
     pub fn plan(&self, c: &Config) -> Result<Value> {
@@ -180,7 +200,7 @@ struct Binding<'a> {
 /// A request fingerprint binds the preview to the exact route, model, output
 /// folder, text, options and reference image content. Only the digest is saved.
 pub fn binding_fingerprint(c: &Config, input: &Input) -> Result<String> {
-    let reference_sha256 = input.image.as_ref().map(file_sha256).transpose()?;
+    let reference_sha256 = input.image.as_deref().map(file_sha256).transpose()?;
     let binding = Binding {
         version: 1,
         config_revision: c.revision,
@@ -198,6 +218,7 @@ pub fn binding_fingerprint(c: &Config, input: &Input) -> Result<String> {
 }
 
 fn file_sha256(path: &Path) -> Result<String> {
+    local_path(path)?;
     let mut file = fs::File::open(path).context("无法读取参考图片")?;
     let size = file.metadata()?.len();
     ensure!(size <= 12 * 1024 * 1024, "参考图片超过 12 MB。");
@@ -235,10 +256,7 @@ fn verify_ticket(s: &Store, c: &Config, input: &Input, ticket: Uuid) -> Result<P
         "此预览票据已经消费，请使用原任务号查询结果"
     );
     ensure!(Local::now() <= value.expires, "预览票据已过期，请重新预览");
-    ensure!(
-        s.load()?.revision == c.revision,
-        "设置已更改，请重新预览渠道和参数"
-    );
+    s.ensure_current(c)?;
     ensure!(
         value.config_revision == c.revision,
         "设置已更改，请重新预览渠道和参数"
@@ -266,7 +284,8 @@ fn consume_ticket(s: &Store, mut ticket: PreviewTicket) -> Result<()> {
 /// Persist a preview before any provider call. The returned ticket is the only
 /// authority accepted by the paid submission path.
 pub fn preview(s: &Store, c: &Config, input: &Input) -> Result<Value> {
-    input.validate(c)?;
+    s.ensure_current(c)?;
+    let mut plan = input.plan(c)?;
     let ticket = Uuid::new_v4();
     let created = Local::now();
     let expires = created + ChronoDuration::minutes(PREVIEW_TICKET_TTL_MINUTES);
@@ -287,7 +306,6 @@ pub fn preview(s: &Store, c: &Config, input: &Input) -> Result<Value> {
         &ticket_path(s, ticket),
         &serde_json::to_vec_pretty(&record)?,
     )?;
-    let mut plan = input.plan(c)?;
     plan["ticket"] = json!(ticket);
     plan["expires"] = json!(expires);
     Ok(plan)
@@ -295,9 +313,11 @@ pub fn preview(s: &Store, c: &Config, input: &Input) -> Result<Value> {
 
 /// Check a ticket before showing the final confirmation dialog.
 pub fn ticket_matches(s: &Store, c: &Config, input: &Input, ticket: Uuid) -> Result<()> {
-    if job_path(s, ticket).try_exists()? {
-        return Ok(());
-    }
+    ensure!(
+        !job_path(s, ticket).try_exists()?,
+        "已登记此任务，请查询原任务。"
+    );
+    input.validate(c)?;
     verify_ticket(s, c, input, ticket).map(|_| ())
 }
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
@@ -329,6 +349,9 @@ pub struct Job {
     pub spec: String,
     pub path: PathBuf,
     pub remote: Option<String>,
+    /// 仅保存服务地址的摘要，防止更换网关后把原任务号发给另一家。
+    #[serde(default)]
+    route_hash: String,
     pub detail: String,
     #[serde(default)]
     pub bytes: u64,
@@ -336,7 +359,7 @@ pub struct Job {
 impl Job {
     pub fn public(&self) -> Value {
         let mut data = json!({"state":self.state,"ticket":self.ticket,"kind":self.kind,"provider":self.provider,
-            "model":self.model,"detail":self.detail,"bytes":self.bytes,"created":self.created});
+            "model":self.model,"detail":self.detail,"bytes":self.bytes,"created":self.created,"spec":self.spec});
         if self.state == State::Saved {
             data["path"] = json!(self.path);
             data["file_exists"] = json!(self.path.is_file())
@@ -352,7 +375,7 @@ impl Job {
     fn reserve(c: &Config, i: &Input, ticket: Uuid) -> Self {
         let ext = match i.kind {
             Kind::Image => "png",
-            Kind::Speech => "mp3",
+            Kind::Speech | Kind::Music => "mp3",
             Kind::Video => "mp4",
             Kind::Describe => "txt",
         };
@@ -372,6 +395,7 @@ impl Job {
             spec: i.spec(c),
             path,
             remote: None,
+            route_hash: format!("{:x}", Sha256::digest(c.endpoint(i.kind).as_bytes())),
             detail: "尚无最终回执。中断时先核对渠道记录，不要再次下单。".into(),
             bytes: 0,
         }
@@ -382,6 +406,7 @@ impl Job {
         Ok(j)
     }
     fn accept(&mut self) -> Result<()> {
+        local_path(&self.path)?;
         let n = self.path.metadata()?.len();
         ensure!(n > 0 && n <= 256 * 1024 * 1024, "素材为空或超过接收限制。");
         let mut head = [0u8; 24];
@@ -401,7 +426,7 @@ impl Job {
                 ensure!(&head[4..8] == b"ftyp", "未收到可识别的 MP4 容器。");
                 ("mp4", "MP4 · 请在项目中核对时长及音轨".into())
             }
-            Kind::Speech => {
+            Kind::Speech | Kind::Music => {
                 if head.starts_with(b"RIFF") && &head[8..12] == b"WAVE" {
                     ("wav", "WAV".into())
                 } else if head.starts_with(b"ID3") || head[0] == 255 && head[1] & 224 == 224 {
@@ -420,8 +445,10 @@ impl Job {
         };
         let dest = self.path.with_extension(ext);
         if dest != self.path {
-            ensure!(!dest.exists(), "目标已存在。");
-            fs::rename(&self.path, &dest)?;
+            // 同卷硬链接以独占方式创建新名字，不允许覆盖已有文件。
+            fs::hard_link(&self.path, &dest)
+                .context("无法安全创建正确扩展名的文件，原始文件已保留")?;
+            fs::remove_file(&self.path)?;
             self.path = dest;
         }
         self.state = State::Saved;
@@ -443,17 +470,44 @@ impl Job {
     }
 }
 pub fn inspect_image(path: &Path) -> Result<(u32, u32)> {
-    let img = image::ImageReader::open(path)?.with_guessed_format()?;
+    local_path(path)?;
+    let bytes = read_image_bytes(path)?;
+    let img = decode_picture(&bytes)?;
+    Ok((img.width(), img.height()))
+}
+
+fn read_image_bytes(path: &Path) -> Result<Vec<u8>> {
+    local_path(path)?;
+    ensure!(
+        path.is_file() && path.metadata()?.len() <= 256 * 1024 * 1024,
+        "请选择不超过 256 MiB 的本机图片。"
+    );
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(256 * 1024 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .context("无法读取图片")?;
+    ensure!(bytes.len() <= 256 * 1024 * 1024, "图片超过 256 MiB。");
+    Ok(bytes)
+}
+
+// 尺寸、完整解码、预览缩略图和文件摘要必须对应同一份字节。
+fn decode_picture(bytes: &[u8]) -> Result<image::DynamicImage> {
+    let reader = || image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format();
+    let mut img = reader()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    limits.max_alloc = Some(384 * 1024 * 1024);
+    img.limits(limits.clone());
     let (w, h) = img.into_dimensions().context("图片头无效")?;
     ensure!(
         (w as u64) * (h as u64) <= 48_000_000 && w > 0 && h > 0,
         "图片尺寸异常。"
     );
-    image::ImageReader::open(path)?
-        .with_guessed_format()?
-        .decode()
-        .context("图片无法完整解码")?;
-    Ok((w, h))
+    let mut reader = reader()?;
+    reader.limits(limits);
+    reader.decode().context("图片无法完整解码")
 }
 fn job_path(s: &Store, id: Uuid) -> PathBuf {
     s.root.join("jobs").join(format!("{id}.json"))
@@ -489,12 +543,20 @@ pub fn save_bytes(j: &Job, b: &[u8]) -> Result<()> {
 /// any remote service. With no path, the newest image in the relay output
 /// folder is selected.
 pub fn image_check(s: &Store, requested: Option<&Path>) -> Result<Value> {
+    Ok(read_picture(s, requested)?.0)
+}
+pub(crate) fn read_picture(
+    s: &Store,
+    requested: Option<&Path>,
+) -> Result<(Value, image::DynamicImage)> {
     let path = match requested {
         Some(path) => path.to_owned(),
         None => {
             let mut candidates = Vec::new();
-            if s.output.is_dir() {
-                for entry in fs::read_dir(&s.output)?.flatten() {
+            let configured = s.load()?.output.clone();
+            local_path(&configured)?;
+            if configured.is_dir() {
+                for entry in fs::read_dir(&configured)?.flatten() {
                     let path = entry.path();
                     if path.is_file()
                         && matches!(
@@ -520,16 +582,12 @@ pub fn image_check(s: &Store, requested: Option<&Path>) -> Result<Value> {
                 .context("输出目录没有可核验的已有图片，请提供图片绝对路径")?
         }
     };
-    ensure!(
-        path.is_absolute() && !path.to_string_lossy().starts_with(r"\\"),
-        "图片路径必须是本机绝对路径"
-    );
+    local_path(&path)?;
     ensure!(
         path.is_file() && !path.is_symlink(),
         "图片必须是本机普通文件"
     );
-    let bytes = fs::read(&path).context("无法读取本机图片")?;
-    ensure!(bytes.len() <= 256 * 1024 * 1024, "图片超过 256 MB");
+    let bytes = read_image_bytes(&path)?;
     let format = image::guess_format(&bytes).context("图片格式无法识别")?;
     ensure!(
         matches!(
@@ -538,27 +596,32 @@ pub fn image_check(s: &Store, requested: Option<&Path>) -> Result<Value> {
         ),
         "仅支持 PNG、JPEG 或 WebP 图片"
     );
-    let (width, height) = inspect_image(&path)?;
+    let decoded = decode_picture(&bytes)?;
+    let (width, height) = (decoded.width(), decoded.height());
     let digest = Sha256::digest(&bytes);
-    Ok(json!({
-        "path": path,
-        "format": format!("{format:?}"),
-        "width": width,
-        "height": height,
-        "bytes": bytes.len(),
-        "sha256": format!("{digest:x}"),
-        "decoded": true,
-        "submitted": false,
-        "network": false,
-        "note": "只读核验，没有再次发起图片生成"
-    }))
+    Ok((
+        json!({
+            "path": path,
+            "format": format!("{format:?}"),
+            "width": width,
+            "height": height,
+            "bytes": bytes.len(),
+            "sha256": format!("{digest:x}"),
+            "decoded": true,
+            "submitted": false,
+            "network": false,
+            "note": "只读核验，没有再次发起图片生成"
+        }),
+        decoded,
+    ))
 }
 fn accept_mag(j: &mut Job, reply: &Value) -> Result<()> {
+    // 在尝试读取文件之前保留首个上游编号。部分写入不能让收据丢失。
+    if j.remote.is_none() {
+        j.remote = magpie::task_id(reply);
+    }
     if j.path.is_file() {
         return j.accept();
-    }
-    if let Some(id) = magpie::task_id(reply) {
-        j.remote = Some(id)
     }
     ensure!(
         j.remote.is_some(),
@@ -569,11 +632,26 @@ fn accept_mag(j: &mut Job, reply: &Value) -> Result<()> {
     Ok(())
 }
 /// Called only after an explicit user confirmation. The same ticket cannot order twice.
-pub fn submit(s: &Store, c: &Config, r: &Input, ticket: Uuid) -> Result<Job> {
+pub(crate) fn submit(s: &Store, c: &Config, r: &Input, ticket: Uuid) -> Result<Job> {
     let _guard = s.lock("submit")?;
     if job_path(s, ticket).try_exists()? {
         return Job::load(s, ticket);
     }
+    let settings_guard = s.lock("prefs")?;
+    // 锁住已审核的参考文件，避免确认后到发送前被改写或替换。
+    use std::os::windows::fs::OpenOptionsExt;
+    let _reference = if let Some(path) = &r.image {
+        local_path(path)?;
+        Some(
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(path)
+                .context("参考图正在被修改，请重新预览")?,
+        )
+    } else {
+        None
+    };
     let preview = verify_ticket(s, c, r, ticket)?;
     r.validate(c)?;
     fs::create_dir_all(&c.output)?;
@@ -583,6 +661,7 @@ pub fn submit(s: &Store, c: &Config, r: &Input, ticket: Uuid) -> Result<Job> {
     // The reservation is durable before consumption. A crash after this point
     // can only return the same job, never create a second provider request.
     consume_ticket(s, preview)?;
+    drop(settings_guard);
     let result = (|| -> Result<()> {
         if j.provider == Provider::Magpie && matches!(j.kind, Kind::Image | Kind::Video) {
             let mut conn = Gateway::connect()?;
@@ -612,9 +691,22 @@ pub fn query(s: &Store, c: &Config, id: Uuid) -> Result<Job> {
     if j.state == State::Saved {
         return Ok(j);
     }
+    s.ensure_current(c)?;
+    c.check(j.kind)?;
     ensure!(
-        j.provider == c.active(j.kind) && j.model == c.lane(j.kind).model,
-        "请切回原渠道和原模型再查。"
+        j.provider == c.active(j.kind)
+            && j.model == c.lane(j.kind).model
+            && j.route_hash == format!("{:x}", Sha256::digest(c.endpoint(j.kind).as_bytes())),
+        "请切回原渠道、地址和模型再查。"
+    );
+    local_path(&j.path)?;
+    ensure!(
+        j.path
+            .file_stem()
+            .and_then(|v| v.to_str())
+            .is_some_and(|stem| stem.starts_with("relay-")
+                && stem.ends_with(&j.ticket.simple().to_string()[..14])),
+        "回执文件名不匹配。"
     );
     let result = (|| -> Result<()> {
         if j.path.is_file() {
@@ -727,5 +819,120 @@ mod tests {
         assert_eq!(report["height"], 3);
         assert_eq!(report["submitted"], false);
         assert_eq!(report["network"], false);
+    }
+    fn fixture() -> (tempfile::TempDir, Store, Config, Input) {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store {
+            root: dir.path().join("data"),
+            output: dir.path().to_owned(),
+        };
+        let c = s.load().unwrap();
+        let mut i = Input::new(Kind::Image);
+        i.text = "机密创意，仅用于验证".into();
+        (dir, s, c, i)
+    }
+    fn new_ticket(s: &Store, c: &Config, i: &Input) -> Uuid {
+        let v = preview(s, c, i).unwrap();
+        serde_json::from_value(v["ticket"].clone()).unwrap()
+    }
+    #[test]
+    fn expired_and_consumed_tickets_fail_before_io() {
+        let (_d, s, c, i) = fixture();
+        let id = new_ticket(&s, &c, &i);
+        let mut ticket = load_ticket(&s, id).unwrap();
+        ticket.expires = Local::now() - ChronoDuration::minutes(1);
+        atomic(&ticket_path(&s, id), &serde_json::to_vec(&ticket).unwrap()).unwrap();
+        assert!(ticket_matches(&s, &c, &i, id).is_err());
+        let other = new_ticket(&s, &c, &i);
+        consume_ticket(&s, load_ticket(&s, other).unwrap()).unwrap();
+        assert!(ticket_matches(&s, &c, &i, other).is_err());
+        assert!(history(&s).unwrap().is_empty());
+    }
+    #[test]
+    fn reference_content_and_size_are_bound() {
+        let (d, s, c, mut i) = fixture();
+        let p = d.path().join("input.png");
+        image::RgbImage::from_pixel(2, 3, image::Rgb([25, 69, 88]))
+            .save(&p)
+            .unwrap();
+        i.image = Some(p.clone());
+        let id = new_ticket(&s, &c, &i);
+        let raw = fs::read_to_string(ticket_path(&s, id)).unwrap();
+        assert!(!raw.contains(&i.text) && !raw.contains("input.png"));
+        assert!(ticket_matches(&s, &c, &i, id).is_ok());
+        i.size = "1536x1024".into();
+        assert!(ticket_matches(&s, &c, &i, id).is_err());
+        i.size.clear();
+        image::RgbImage::from_pixel(2, 3, image::Rgb([26, 69, 88]))
+            .save(&p)
+            .unwrap();
+        assert!(ticket_matches(&s, &c, &i, id).is_err());
+    }
+    #[test]
+    fn no_unsaved_or_stale_preview() {
+        let (_d, s, mut c, i) = fixture();
+        let old = c.clone();
+        let id = new_ticket(&s, &c, &i);
+        c.lanes[0].model = "different/choice".into();
+        assert!(preview(&s, &c, &i).is_err());
+        s.save(&mut c).unwrap();
+        assert!(ticket_matches(&s, &old, &i, id).is_err());
+        assert!(preview(&s, &old, &i).is_err());
+    }
+    #[test]
+    fn an_unfinished_request_only_polls_its_original_route() {
+        let (_d, s, mut c, i) = fixture();
+        let mut job = Job::reserve(&c, &i, Uuid::new_v4());
+        accept_mag(
+            &mut job,
+            &json!({"content":[{"text":"generation_result id: image-test-only"}]}),
+        )
+        .unwrap();
+        assert_eq!(job.state, State::Pending);
+        assert_eq!(job.remote.as_deref(), Some("image-test-only"));
+        job.record(&s).unwrap();
+        c.official = true;
+        s.save(&mut c).unwrap();
+        assert!(query(&s, &c, job.ticket).is_err());
+        assert_eq!(Job::load(&s, job.ticket).unwrap().state, State::Pending);
+    }
+    #[test]
+    fn final_file_recovers_without_network() {
+        let (_d, s, c, i) = fixture();
+        let job = Job::reserve(&c, &i, Uuid::new_v4());
+        job.record(&s).unwrap();
+        image::RgbImage::from_pixel(2, 3, image::Rgb([8, 48, 50]))
+            .save(&job.path)
+            .unwrap();
+        let recovered = query(&s, &c, job.ticket).unwrap();
+        assert_eq!(recovered.state, State::Saved);
+        assert!(recovered.detail.contains("2 × 3"));
+        assert_eq!(
+            submit(&s, &c, &i, job.ticket).unwrap().bytes,
+            recovered.bytes
+        );
+        assert_eq!(history(&s).unwrap().len(), 1);
+    }
+    #[test]
+    fn lock_is_exclusive_even_across_store_handles() {
+        let (_d, s, _c, _i) = fixture();
+        let lock = s.lock("submit").unwrap();
+        assert!(s.clone().lock("submit").is_err());
+        drop(lock);
+        assert!(s.lock("submit").is_ok());
+    }
+    #[test]
+    fn only_configured_image_folder_is_inspected() {
+        let (d, s, mut c, _i) = fixture();
+        c.output = d.path().join("custom");
+        fs::create_dir(&c.output).unwrap();
+        s.save(&mut c).unwrap();
+        let p = c.output.join("art.png");
+        image::RgbImage::new(9, 8).save(&p).unwrap();
+        assert_eq!(image_check(&s, None).unwrap()["width"], 9);
+        let mut truncated = fs::read(&p).unwrap();
+        truncated.truncate(35);
+        fs::write(&p, truncated).unwrap();
+        assert!(image_check(&s, None).is_err());
     }
 }

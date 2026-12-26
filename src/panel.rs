@@ -1,23 +1,110 @@
-//! Native Windows control panel. It owns no provider HTTP implementation.
-//! Every request delegates to the same validated backend used by CLI and MCP.
+//! Rust 原生桌面。界面只维护草稿和显示状态，网络、凭据、审批与磁盘操作由公共模块处理。
 use crate::{
     config::{Config, Kind, Provider, Store},
     magpie::Gateway,
+    mcp,
     task::{self, Input, Job, State},
     web,
 };
 use anyhow::{Context, Result};
-use eframe::egui::{self, Align, Color32, Layout, RichText, TextEdit};
+use eframe::egui::{self, Align, Color32, FontFamily, Layout, RichText, TextEdit, Vec2};
 use std::{
+    path::PathBuf,
     process::Command,
     sync::mpsc::{self, Receiver, TryRecvError},
     time::Duration,
 };
 use uuid::Uuid;
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MessageBoxW,
-};
 
+const BG: Color32 = Color32::from_rgb(16, 19, 25);
+const CARD: Color32 = Color32::from_rgb(25, 30, 38);
+const RIM: Color32 = Color32::from_rgb(49, 56, 68);
+const TEXT: Color32 = Color32::from_rgb(235, 240, 245);
+const SOFT: Color32 = Color32::from_rgb(166, 179, 195);
+const MINT: Color32 = Color32::from_rgb(109, 231, 188);
+const WARN: Color32 = Color32::from_rgb(255, 192, 116);
+const INK: Color32 = Color32::from_rgb(12, 37, 33);
+fn card() -> egui::Frame {
+    egui::Frame::new()
+        .inner_margin(18)
+        .fill(CARD)
+        .corner_radius(13)
+        .stroke((1., RIM))
+}
+fn primary(label: &str) -> egui::Button<'_> {
+    egui::Button::new(RichText::new(label).color(INK).strong())
+        .fill(MINT)
+        .min_size(Vec2::new(105., 34.))
+}
+fn hint(ui: &mut egui::Ui, text: impl Into<String>) {
+    ui.label(RichText::new(text).size(13.).color(SOFT));
+}
+fn note(ui: &mut egui::Ui, good: bool, text: &str) {
+    let (fg, bg) = if good {
+        (MINT, Color32::from_rgb(20, 51, 46))
+    } else {
+        (WARN, Color32::from_rgb(57, 42, 30))
+    };
+    egui::Frame::new()
+        .inner_margin(egui::Margin::symmetric(13, 10))
+        .fill(bg)
+        .corner_radius(9)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.colored_label(fg, text);
+        });
+}
+fn style(ctx: &egui::Context) {
+    // 直接读取 Windows 已安装的字体，不安装字体，不随包分发系统字体。
+    let fonts_dir = std::env::var_os("WINDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| "C:\\Windows".into())
+        .join("Fonts");
+    for name in [
+        "msyh.ttc",
+        "msyh.ttf",
+        "simhei.ttf",
+        "simsun.ttc",
+        "msjh.ttc",
+    ] {
+        if let Ok(data) = std::fs::read(fonts_dir.join(name)) {
+            let mut f = egui::FontDefinitions::default();
+            f.font_data
+                .insert("han".into(), egui::FontData::from_owned(data).into());
+            for family in [FontFamily::Proportional, FontFamily::Monospace] {
+                f.families.entry(family).or_default().push("han".into());
+            }
+            ctx.set_fonts(f);
+            break;
+        }
+    }
+    ctx.style_mut(|s| {
+        s.visuals = egui::Visuals::dark();
+        s.visuals.panel_fill = BG;
+        s.visuals.extreme_bg_color = Color32::from_rgb(13, 16, 22);
+        s.visuals.window_fill = CARD;
+        s.visuals.override_text_color = None;
+        s.visuals.widgets.noninteractive.fg_stroke.color = TEXT;
+        s.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(39, 47, 59);
+        s.visuals.widgets.inactive.fg_stroke.color = TEXT;
+        s.visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(51, 68, 82);
+        s.visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1., RIM);
+        s.visuals.selection.bg_fill = Color32::from_rgb(30, 92, 79);
+        s.visuals.selection.stroke.color = MINT;
+        s.visuals.hyperlink_color = MINT;
+        s.spacing.item_spacing = Vec2::new(10., 10.);
+        s.spacing.button_padding = Vec2::new(13., 7.);
+        s.spacing.interact_size.y = 32.;
+        for (t, sz) in [
+            (egui::TextStyle::Body, 15.),
+            (egui::TextStyle::Button, 15.),
+            (egui::TextStyle::Heading, 20.),
+            (egui::TextStyle::Small, 13.),
+        ] {
+            s.text_styles.insert(t, egui::FontId::proportional(sz));
+        }
+    });
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Home,
@@ -25,952 +112,1044 @@ enum Page {
     History,
     Help,
 }
-#[derive(Clone)]
+type Outcome<T> = std::result::Result<T, String>;
 enum Event {
-    Catalog(Kind, Result<Vec<String>, String>),
-    Submit(Result<Job, String>),
-    Query(Result<Job, String>),
+    Catalog(Kind, Outcome<Vec<String>>),
+    Job(Outcome<Job>),
+    Image(Outcome<(PathBuf, egui::ColorImage, String)>),
 }
-
 struct RelayApp {
     store: Store,
     config: Config,
+    original: Config,
     page: Page,
     kind: Kind,
-    draft: Input,
-    preview_ticket: Option<Uuid>,
-    models: [Vec<String>; 4],
+    editing: Kind,
+    drafts: [Input; 5],
+    preview: Option<(Uuid, String)>,
+    catalog: [Vec<String>; 5],
     history: Vec<Job>,
-    current_job: Option<Job>,
     worker: Option<Receiver<Event>>,
     busy: String,
     notice: Option<(bool, String)>,
-    dirty: bool,
-    allow_after_uncertain: bool,
-    scroll_to_top: bool,
+    checked_previous: bool,
+    thumb: Option<(PathBuf, egui::TextureHandle, String)>,
+    confirm_close: bool,
 }
 impl RelayApp {
     fn new(cc: &eframe::CreationContext<'_>, store: Store, config: Config) -> Self {
-        let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = Color32::from_rgb(18, 21, 25);
-        visuals.window_fill = Color32::from_rgb(23, 27, 32);
-        visuals.extreme_bg_color = Color32::from_rgb(12, 15, 19);
-        visuals.faint_bg_color = Color32::from_rgb(31, 37, 43);
-        visuals.selection.bg_fill = Color32::from_rgb(24, 116, 91);
-        cc.egui_ctx.set_visuals(visuals);
-        let history = task::history(&store).unwrap_or_default();
-        let current_job = history
-            .iter()
-            .find(|j| matches!(j.state, State::Unknown | State::Pending | State::Sending))
-            .cloned();
-        let kind = Kind::Image;
-        Self {
+        style(&cc.egui_ctx);
+        let mut app = Self {
             store,
+            original: config.clone(),
             config,
             page: Page::Home,
-            kind,
-            draft: Input::new(kind),
-            preview_ticket: None,
-            models: std::array::from_fn(|_| Vec::new()),
-            history,
-            current_job,
+            kind: Kind::Image,
+            editing: Kind::Image,
+            drafts: Kind::ALL.map(Input::new),
+            preview: None,
+            catalog: Default::default(),
+            history: vec![],
             worker: None,
             busy: String::new(),
             notice: None,
-            dirty: false,
-            allow_after_uncertain: false,
-            scroll_to_top: true,
+            checked_previous: false,
+            thumb: None,
+            confirm_close: false,
+        };
+        app.refresh_history();
+        app
+    }
+    fn dirty(&self) -> bool {
+        self.config != self.original
+    }
+    fn refresh_history(&mut self) {
+        match task::history(&self.store) {
+            Ok(v) => self.history = v,
+            Err(e) => self.error(e),
         }
     }
-    fn spawn<F>(&mut self, label: &str, work: F)
-    where
-        F: FnOnce() -> Event + Send + 'static,
-    {
+    fn unconfirmed(&self) -> Option<&Job> {
+        self.history.iter().find(|j| j.state != State::Saved)
+    }
+    fn error(&mut self, e: impl ToString) {
+        self.notice = Some((false, e.to_string()))
+    }
+    fn ok(&mut self, t: impl Into<String>) {
+        self.notice = Some((true, t.into()))
+    }
+    fn spawn(&mut self, label: &str, f: impl FnOnce() -> Event + Send + 'static) {
+        if self.worker.is_some() {
+            return;
+        }
         let (tx, rx) = mpsc::channel();
-        self.busy = label.to_owned();
         self.worker = Some(rx);
+        self.busy = label.into();
+        self.notice = None;
         std::thread::spawn(move || {
-            let _ = tx.send(work());
+            let _ = tx.send(f());
         });
     }
-    fn poll_worker(&mut self) {
-        let received = self.worker.as_ref().map(Receiver::try_recv);
-        match received {
-            Some(Ok(event)) => {
-                self.worker = None;
-                self.busy.clear();
-                match event {
-                    Event::Catalog(kind, result) => match result {
-                        Ok(models) => {
-                            let count = models.len();
-                            self.models[kind.index()] = models;
-                            self.notice = Some((
-                                true,
-                                format!("已读取 {count} 个模型。读取列表不创建生成任务。"),
-                            ));
-                        }
-                        Err(e) => self.notice = Some((false, e)),
-                    },
-                    Event::Submit(result) | Event::Query(result) => match result {
-                        Ok(job) => {
-                            self.current_job = if job.state == State::Saved {
-                                None
-                            } else {
-                                Some(job.clone())
-                            };
-                            self.notice = Some((
-                                job.state == State::Saved,
-                                format!("{} · {}", job.state.label(), job.detail),
-                            ));
-                            self.history = task::history(&self.store).unwrap_or_default();
-                            self.allow_after_uncertain = false;
-                        }
-                        Err(e) => self.notice = Some((false, e)),
-                    },
+    fn poll(&mut self, ctx: &egui::Context) {
+        let Some(worker) = self.worker.as_ref() else {
+            return;
+        };
+        let event = worker.try_recv();
+        if matches!(event, Err(TryRecvError::Empty)) {
+            ctx.request_repaint_after(Duration::from_millis(90));
+            return;
+        }
+        self.worker = None;
+        self.busy.clear();
+        match event {
+            Ok(Event::Catalog(k, Ok(rows))) => {
+                let count = rows.len();
+                let found = rows.contains(&self.config.lane(k).model);
+                self.catalog[k.index()] = rows;
+                if found {
+                    self.ok(format!(
+                        "已读取 {count} 个模型，目录中有当前模型。未提交生成。"
+                    ))
+                } else {
+                    self.error(format!(
+                        "已读取 {count} 个模型，目录中未找到当前 ID。请核对后选择。"
+                    ))
                 }
             }
-            Some(Err(TryRecvError::Disconnected)) => {
-                self.worker = None;
-                self.busy.clear();
-                self.notice = Some((
-                    false,
-                    "后台操作提前结束。请查看任务历史和服务商记录，再决定下一步。".into(),
+            Ok(Event::Image(Ok((path, img, report)))) => {
+                self.thumb = Some((
+                    path,
+                    ctx.load_texture("local-image", img, egui::TextureOptions::LINEAR),
+                    report,
                 ));
+                self.ok("图片完整解码通过。只读取本机文件，没有上传或提交生成。");
             }
-            Some(Err(TryRecvError::Empty)) | None => {}
+            Ok(Event::Job(Ok(job))) => {
+                self.refresh_history();
+                self.checked_previous = false;
+                self.notice = Some((
+                    job.state == State::Saved,
+                    format!("{} · {}", job.state.label(), job.detail),
+                ));
+                if job.state == State::Saved && job.kind == Kind::Image {
+                    self.inspect(job.path)
+                }
+            }
+            Ok(Event::Catalog(_, Err(e)) | Event::Image(Err(e)) | Event::Job(Err(e))) => {
+                self.refresh_history();
+                self.error(e)
+            }
+            Err(_) => {
+                self.refresh_history();
+                self.error("后台操作中断。先检查任务历史及原渠道订单，不要重复提交。")
+            }
         }
     }
-    fn fetch_catalog(&mut self, kind: Kind) {
+    fn inspect(&mut self, path: PathBuf) {
+        self.thumb = None;
+        let store = self.store.clone();
+        self.spawn("正在本机核验图片", move || {
+            let read = || -> Result<_> {
+                let (v, decoded) = task::read_picture(&store, Some(&path))?;
+                let img = decoded.thumbnail(800, 600).to_rgba8();
+                let size = [img.width() as usize, img.height() as usize];
+                let text = format!(
+                    "{} × {}   ·   {}   ·   {:.2} MiB\nSHA-256   {}…",
+                    v["width"],
+                    v["height"],
+                    v["format"].as_str().unwrap_or(""),
+                    v["bytes"].as_u64().unwrap_or(0) as f64 / 1048576.,
+                    &v["sha256"].as_str().context("缺少指纹")?[..16]
+                );
+                Ok((
+                    path,
+                    egui::ColorImage::from_rgba_unmultiplied(size, &img),
+                    text,
+                ))
+            };
+            Event::Image(read().map_err(|e| e.to_string()))
+        });
+    }
+    fn fetch(&mut self, k: Kind) {
+        if let Err(e) = self.store.ensure_current(&self.config) {
+            self.error(e);
+            return;
+        }
         let config = self.config.clone();
-        self.spawn("正在进行只读连接检查…", move || {
-            let result = (|| -> anyhow::Result<Vec<String>> {
-                if config.active(kind) == Provider::Magpie
-                    && matches!(kind, Kind::Image | Kind::Video)
-                {
-                    let catalog = Gateway::connect()?.catalog()?;
-                    Ok(if kind == Kind::Image {
-                        catalog.images
+        self.catalog[k.index()].clear();
+        self.spawn("正在读取模型目录", move || {
+            let read = || -> Result<_> {
+                if config.active(k) == Provider::Magpie && matches!(k, Kind::Image | Kind::Video) {
+                    let models = Gateway::connect()?.catalog()?;
+                    Ok(if k == Kind::Image {
+                        models.images
                     } else {
-                        catalog.videos
+                        models.videos
                     })
                 } else {
-                    web::catalog(&config, kind)
+                    web::catalog(&config, k)
                 }
-            })()
-            .map_err(|e| e.to_string());
-            Event::Catalog(kind, result)
-        });
+            };
+            Event::Catalog(k, read().map_err(|e| e.to_string()))
+        })
     }
-    fn save_config(&mut self) {
+    fn invalidate(&mut self) {
+        self.preview = None;
+        self.checked_previous = false;
+        self.notice = None;
+        self.catalog = Default::default();
+    }
+    fn save(&mut self) {
+        self.invalidate();
         match self.store.save(&mut self.config) {
             Ok(()) => {
-                self.dirty = false;
-                self.preview_ticket = None;
-                self.notice = Some((true, "设置已加密保存到当前 Windows 用户配置。".into()));
+                self.original = self.config.clone();
+                self.ok("已保存到当前用户的加密配置。新任务使用更新后的渠道。")
             }
-            Err(e) => self.notice = Some((false, e.to_string())),
+            Err(e) => self.error(e),
         }
     }
-    fn start_preview(&mut self) {
-        self.draft.kind = self.kind;
-        match task::preview(&self.store, &self.config, &self.draft) {
+    fn reload(&mut self) {
+        self.invalidate();
+        match self.store.load() {
+            Ok(cfg) => {
+                self.original = cfg.clone();
+                self.config = cfg;
+                self.ok("已重新加载保存的设置。")
+            }
+            Err(e) => self.error(e),
+        }
+    }
+    fn preview(&mut self) {
+        self.preview = None;
+        if self.dirty() {
+            self.error("请先保存或撤销设置。");
+            return;
+        }
+        match task::preview(&self.store, &self.config, &self.drafts[self.kind.index()]) {
             Ok(plan) => {
-                self.preview_ticket = plan["ticket"].as_str().and_then(|v| v.parse().ok());
-                self.notice = Some((
-                    true,
-                    format!(
-                        "预览就绪，有效 15 分钟。{} · {} · {}",
-                        self.config.active(self.kind).label(),
-                        plan["model"].as_str().unwrap_or_default(),
-                        plan["spec"].as_str().unwrap_or_default()
-                    ),
-                ));
+                if let Some(id) = plan["ticket"].as_str().and_then(|s| s.parse().ok()) {
+                    self.notice = None;
+                    self.preview = Some((
+                        id,
+                        format!(
+                            "{}   /   {}   /   {}",
+                            self.config.active(self.kind).label(),
+                            self.config.lane(self.kind).model,
+                            plan["spec"].as_str().unwrap_or_default()
+                        ),
+                    ));
+                }
             }
-            Err(e) => {
-                self.preview_ticket = None;
-                self.notice = Some((false, e.to_string()));
-            }
+            Err(e) => self.error(e),
         }
     }
-    fn start_submit(&mut self) {
-        let Some(ticket) = self.preview_ticket else {
-            self.notice = Some((false, "请先运行不收费的参数预览。".into()));
+    fn submit(&mut self) {
+        let Some((id, _)) = self.preview.take() else {
             return;
         };
-        if let Err(e) = task::ticket_matches(&self.store, &self.config, &self.draft, ticket) {
-            self.preview_ticket = None;
-            self.notice = Some((false, format!("预览已失效，未提交。{e}")));
+        let draft = self.drafts[self.kind.index()].clone();
+        if self.dirty() || self.worker.is_some() {
             return;
         }
-        if !confirm_submission(&self.config, &self.draft) {
-            self.notice = Some((true, "已取消，本次没有提交。".into()));
+        if let Err(e) = task::ticket_matches(&self.store, &self.config, &draft, id) {
+            self.error(e);
             return;
         }
-        let store = self.store.clone();
-        let config = self.config.clone();
-        let draft = self.draft.clone();
-        self.preview_ticket = None;
-        self.allow_after_uncertain = false;
-        self.spawn("正在提交并等待服务商回执…", move || {
-            Event::Submit(task::submit(&store, &config, &draft, ticket).map_err(|e| e.to_string()))
-        });
-    }
-    fn query_current(&mut self) {
-        let Some(job) = self.current_job.clone() else {
+        if !mcp::approve(&self.config, &draft) {
+            self.ok("已取消，未发送请求。");
             return;
-        };
-        let store = self.store.clone();
-        let config = self.config.clone();
-        self.spawn("正在核对同一任务…", move || {
-            Event::Query(task::query(&store, &config, job.ticket).map_err(|e| e.to_string()))
-        });
+        }
+        let (store, cfg) = (self.store.clone(), self.config.clone());
+        self.checked_previous = false;
+        self.spawn("已确认，正在等候渠道回执", move || {
+            Event::Job(task::submit(&store, &cfg, &draft, id).map_err(|e| e.to_string()))
+        })
     }
-    fn topbar(&mut self, ui: &mut egui::Ui) {
+    fn query(&mut self, id: Uuid) {
+        let (s, c) = (self.store.clone(), self.config.clone());
+        self.spawn("正在查询原任务", move || {
+            Event::Job(task::query(&s, &c, id).map_err(|e| e.to_string()))
+        })
+    }
+    fn navigate(&mut self, page: Page) {
+        self.page = page;
+        self.notice = None;
+        if page == Page::History {
+            self.refresh_history()
+        }
+        if page == Page::Channels {
+            self.editing = self.kind;
+        }
+    }
+    fn sidebar(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(8.);
         ui.horizontal(|ui| {
-            ui.heading(RichText::new("Koda Relay").strong().size(24.0));
-            ui.add_space(8.0);
-            ui.label(RichText::new("Rust 本机媒体路由").color(Color32::from_rgb(144, 159, 170)));
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(39.), egui::Sense::hover());
+            let painter = ui.painter_at(rect);
+            painter.rect_filled(rect, 12., MINT);
+            for i in [0., 1.] {
+                let o = rect.left_top() + egui::vec2(10. + i * 10., 10.);
+                painter.line_segment([o, o + egui::vec2(9., 9.5)], (3., INK));
+                painter.line_segment(
+                    [o + egui::vec2(9., 9.5), o + egui::vec2(0., 19.)],
+                    (3., INK),
+                );
+            }
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.;
+                ui.label(RichText::new("Koda Relay").size(19.).strong());
+                ui.label(RichText::new("MEDIA   /   02").size(11.).color(MINT));
+            });
+        });
+        ui.add_space(26.);
+        hint(ui, "工作空间");
+        for (page, name) in [
+            (Page::Home, "创作台"),
+            (Page::Channels, "渠道设置"),
+            (Page::History, "任务记录"),
+            (Page::Help, "接入与帮助"),
+        ] {
+            let active = self.page == page;
+            let widget = egui::Button::new(RichText::new(name).size(16.).color(if active {
+                MINT
+            } else {
+                SOFT
+            }))
+            .fill(if active {
+                Color32::from_rgb(23, 55, 51)
+            } else {
+                Color32::TRANSPARENT
+            })
+            .corner_radius(9.);
+            if ui.add_sized([ui.available_width(), 41.], widget).clicked() {
+                self.navigate(page)
+            }
+        }
+        ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+            hint(ui, format!("v{}   /   Windows", env!("CARGO_PKG_VERSION")));
+            ui.separator();
+            hint(ui, "每笔单独确认\n失败即停，不换渠道");
+            ui.label(RichText::new("费用保护已开启").color(MINT));
+        });
+    }
+    fn header(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(match self.page {
+                    Page::Home => "创作台",
+                    Page::Channels => "渠道设置",
+                    Page::History => "任务记录",
+                    Page::Help => "接入与帮助",
+                })
+                .size(26.)
+                .strong(),
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let mode = if self.config.official {
-                    "Koda 官方模式"
+                let can = !self.dirty() && self.worker.is_none();
+                if ui
+                    .add_enabled(
+                        can,
+                        egui::Button::new(if self.config.official {
+                            "切回个人渠道"
+                        } else {
+                            "切到 Koda 官方"
+                        }),
+                    )
+                    .on_hover_text("立即保存模式，只影响之后的新任务。")
+                    .clicked()
+                {
+                    self.config.official = !self.config.official;
+                    self.save();
+                }
+                if self.dirty() {
+                    ui.colored_label(WARN, "设置未保存");
+                } else if self.config.official {
+                    ui.colored_label(Color32::LIGHT_BLUE, "Koda 官方");
                 } else {
-                    "个人渠道模式"
-                };
-                ui.label(RichText::new(mode).color(if self.config.official {
-                    Color32::LIGHT_BLUE
-                } else {
-                    Color32::from_rgb(89, 219, 161)
-                }));
-                if !self.busy.is_empty() {
-                    ui.spinner();
-                    ui.label(&self.busy);
-                } else if self.dirty {
-                    ui.label(RichText::new("设置未保存").color(Color32::YELLOW));
+                    ui.colored_label(MINT, "个人渠道");
                 }
             });
         });
-        ui.add_space(6.0);
-        ui.separator();
+        if self.worker.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(&self.busy);
+            });
+        }
+        if let Some((good, msg)) = &self.notice {
+            note(ui, *good, msg);
+        }
+        if self.dirty() && self.page != Page::Channels {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(WARN, "设置尚未生效。");
+                if ui.button("保存更改").clicked() {
+                    self.save()
+                }
+                if ui.button("撤销更改").clicked() {
+                    self.reload()
+                }
+            });
+        }
     }
     fn home(&mut self, ui: &mut egui::Ui) {
-        ui.heading("工作台");
-        ui.label(
-            RichText::new("用个人渠道制作素材，保留 Koda 的项目与剪辑流程。提交前会再次弹出确认。")
-                .color(Color32::from_rgb(164, 175, 184)),
-        );
-        ui.add_space(12.0);
         if self.config.official {
-            callout(
+            note(
                 ui,
                 false,
-                "当前选择 Koda 官方模式。Relay 不会调用 Koda 私有接口，请在 Koda 原生界面使用官方生成功能。",
+                "Relay 已暂停个人渠道。需要官方生成时，请在 Koda 内查看积分报价并单独批准。",
             );
-        } else if let Some(job) = &self.current_job {
-            let text = format!(
-                "上一任务 {}，{}，{}。先核对原服务商记录，避免重复下单。",
-                job.ticket,
-                job.state.label(),
-                job.detail
+            self.local_image(ui);
+            return;
+        }
+        if let Some(j) = self.unconfirmed() {
+            let id = j.ticket;
+            note(
+                ui,
+                false,
+                &format!(
+                    "还有未核对的任务   {} · {} · {}",
+                    j.kind.label(),
+                    j.model,
+                    j.state.label()
+                ),
             );
-            callout(ui, false, &text);
-        }
-        if let Some((good, message)) = &self.notice {
-            callout(ui, *good, message);
-            ui.add_space(8.0);
-        }
-        ui.horizontal_wrapped(|ui| {
-            for kind in Kind::ALL {
-                let provider = self.config.active(kind);
-                let model = if self.config.lane(kind).model.is_empty() {
-                    "未配置模型"
-                } else {
-                    &self.config.lane(kind).model
-                };
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.set_min_width(195.0);
-                    ui.label(RichText::new(kind.label()).strong());
-                    ui.label(provider.label());
-                    ui.label(
-                        RichText::new(model)
-                            .small()
-                            .color(Color32::from_rgb(147, 160, 171)),
-                    );
-                });
-            }
-        });
-        ui.add_space(14.0);
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.heading("创建素材");
             ui.horizontal_wrapped(|ui| {
-                for kind in Kind::ALL {
-                    if ui
-                        .selectable_label(self.kind == kind, kind.label())
-                        .clicked()
-                    {
-                        self.kind = kind;
-                        self.draft.kind = kind;
-                        self.preview_ticket = None;
-                    }
+                if ui
+                    .add_enabled(!self.dirty(), egui::Button::new("核对原任务"))
+                    .clicked()
+                {
+                    self.query(id)
+                }
+                if ui
+                    .checkbox(&mut self.checked_previous, "已核对渠道订单，允许另建新任务")
+                    .changed()
+                {
+                    self.preview = None;
                 }
             });
-            ui.add_space(8.0);
-            let can_edit = !self.config.official
-                && !matches!(
-                    self.config.active(self.kind),
-                    Provider::Disabled | Provider::Assistant
+        }
+        ui.horizontal_wrapped(|ui| {
+            for k in Kind::ALL {
+                if ui.selectable_label(self.kind == k, k.label()).clicked() && self.kind != k {
+                    self.kind = k;
+                    self.preview = None;
+                    self.notice = None;
+                }
+            }
+        });
+        let k = self.kind;
+        let p = self.config.active(k);
+        let ready = self.config.check(k);
+        card().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(p.label()).size(19.).strong().color(MINT));
+                if external(p) {
+                    ui.label(RichText::new(self.config.lane(k).model.trim()).size(17.));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("调整渠道").clicked() {
+                        self.navigate(Page::Channels)
+                    }
+                });
+            });
+            if let Err(e) = ready {
+                hint(ui, e.to_string());
+                return;
+            }
+            if p == Provider::Magpie && matches!(k, Kind::Image | Kind::Video) {
+                hint(ui, "使用喜鹊现有授权，费用以所选上游为准。");
+            } else {
+                hint(ui, self.config.endpoint(k));
+            }
+            ui.separator();
+            let draft = &mut self.drafts[k.index()];
+            let previous = draft.clone();
+            let placeholder = match k {
+                Kind::Image => "描述画面主体、环境和光线。可选择一张已授权的参考图。",
+                Kind::Video => "描述镜头、运动和主体。",
+                Kind::Describe => "选择一张本机图片，说明需要分析的内容。",
+                Kind::Speech => "输入要朗读的文字。",
+                Kind::Music => "描述原创纯音乐的情绪、速度与乐器。",
+            };
+            ui.add(
+                TextEdit::multiline(&mut draft.text)
+                    .desired_rows(4)
+                    .margin(12.)
+                    .desired_width(f32::INFINITY)
+                    .hint_text(placeholder),
+            );
+            ui.horizontal_wrapped(|ui| {
+                let allow_pic = matches!(
+                    (k, p),
+                    (Kind::Image, Provider::Magpie | Provider::Agnes)
+                        | (Kind::Video, Provider::Magpie)
+                        | (Kind::Describe, _)
                 );
-            ui.add_enabled_ui(can_edit, |ui| {
-                ui.label("提示词或旁白文字");
-                let changed = ui
-                    .add(
-                        TextEdit::multiline(&mut self.draft.text)
-                            .desired_rows(5)
-                            .desired_width(f32::INFINITY)
-                            .hint_text("写下本次任务要生成的内容"),
-                    )
-                    .changed();
-                if changed {
-                    self.preview_ticket = None;
+                if allow_pic
+                    && ui.button("选择参考图").clicked()
+                    && let Some(path) = pick_image()
+                {
+                    draft.image = Some(path);
                 }
-                if matches!(self.kind, Kind::Image | Kind::Video | Kind::Describe) {
-                    ui.horizontal(|ui| {
-                        ui.label("本机参考图");
-                        if let Some(path) = &self.draft.image {
-                            ui.label(path.display().to_string());
-                        } else {
-                            ui.label(RichText::new("未选择").weak());
-                        }
-                        if ui.button("选择图片…").clicked() {
-                            if let Some(path) = rfd::FileDialog::new()
-                                .add_filter("图片", &["png", "jpg", "jpeg", "webp"])
-                                .pick_file()
-                            {
-                                self.draft.image = Some(path);
-                                self.preview_ticket = None;
-                            }
-                        }
-                        if self.draft.image.is_some() && ui.small_button("移除").clicked() {
-                            self.draft.image = None;
-                            self.preview_ticket = None;
-                        }
-                    });
+                if let Some(file) = &draft.image {
+                    ui.label(file.file_name().unwrap_or_default().to_string_lossy())
+                        .on_hover_text(file.display().to_string());
+                    if ui.small_button("移除").clicked() {
+                        draft.image = None
+                    }
                 }
-                if self.kind == Kind::Image {
-                    ui.horizontal(|ui| {
-                        ui.label("尺寸");
-                        egui::ComboBox::from_id_salt("draft-image-size")
-                            .selected_text(if self.draft.size.is_empty() {
-                                "默认"
-                            } else {
-                                &self.draft.size
-                            })
-                            .show_ui(ui, |ui| {
-                                for (value, label) in [
-                                    ("", "默认"),
-                                    ("1024x1024", "1024 × 1024"),
-                                    ("1536x1024", "1536 × 1024"),
-                                    ("1024x1536", "1024 × 1536"),
-                                ] {
-                                    ui.selectable_value(
-                                        &mut self.draft.size,
-                                        value.to_owned(),
-                                        label,
-                                    );
-                                }
-                            });
-                        if self.config.active(self.kind) != Provider::Agnes {
-                            ui.label("质量");
-                            egui::ComboBox::from_id_salt("draft-quality")
-                                .selected_text(if self.draft.quality.is_empty() {
-                                    "默认"
-                                } else {
-                                    &self.draft.quality
-                                })
-                                .show_ui(ui, |ui| {
-                                    for q in ["", "low", "medium", "high", "auto"] {
-                                        ui.selectable_value(
-                                            &mut self.draft.quality,
-                                            q.to_owned(),
-                                            if q.is_empty() { "默认" } else { q },
-                                        );
-                                    }
-                                });
-                        }
-                    });
-                } else if self.kind == Kind::Video {
-                    ui.horizontal(|ui| {
-                        ui.label("时长");
+                if k == Kind::Image || k == Kind::Video {
+                    let pixel = ["", "1024x1024", "1536x1024", "1024x1536"];
+                    let ratio = ["", "16:9", "9:16", "1:1", "4:3", "3:4", "3:2", "2:3"];
+                    let mut sizes = if k == Kind::Video || p == Provider::Agnes {
+                        ratio.to_vec()
+                    } else {
+                        pixel.to_vec()
+                    };
+                    if k == Kind::Image && p == Provider::Magpie {
+                        sizes.extend(&ratio[1..]);
+                    }
+                    choose(ui, "尺寸", &mut draft.size, &sizes);
+                    if k == Kind::Image && p != Provider::Agnes {
+                        choose(
+                            ui,
+                            "质量",
+                            &mut draft.quality,
+                            &["", "low", "medium", "high", "auto"],
+                        );
+                    }
+                    if k == Kind::Video {
                         ui.add(
-                            egui::DragValue::new(&mut self.draft.seconds)
+                            egui::DragValue::new(&mut draft.seconds)
                                 .range(4..=12)
                                 .suffix(" 秒"),
                         );
-                        ui.label("画幅");
-                        egui::ComboBox::from_id_salt("draft-video-size")
-                            .selected_text(if self.draft.size.is_empty() {
-                                "16:9"
-                            } else {
-                                &self.draft.size
-                            })
-                            .show_ui(ui, |ui| {
-                                for ratio in ["16:9", "9:16", "1:1"] {
-                                    ui.selectable_value(
-                                        &mut self.draft.size,
-                                        ratio.to_owned(),
-                                        ratio,
-                                    );
-                                }
-                            });
-                    });
+                    }
+                }
+                let max = if k == Kind::Music { 2000 } else { 6000 };
+                hint(ui, format!("{} / {max}", draft.text.chars().count()));
+            });
+            if previous != *draft {
+                self.preview = None;
+            }
+            let disabled = self.dirty()
+                || self.worker.is_some()
+                || (self.unconfirmed().is_some() && !self.checked_previous);
+            if let Some((_, summary)) = &self.preview {
+                note(ui, true, &format!("仅预览   ·   有效 15 分钟\n{summary}"));
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add_enabled(!disabled, primary("核对并提交…")).clicked() {
+                        self.submit()
+                    }
+                    if ui.button("取消预览").clicked() {
+                        self.preview = None;
+                    }
+                    hint(ui, "提交可能收费，下一步仍需确认。");
+                });
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    let valid = !self.drafts[k.index()].text.trim().is_empty();
+                    if ui
+                        .add_enabled(!disabled && valid, primary("预览参数"))
+                        .clicked()
+                    {
+                        self.preview()
+                    }
+                    hint(ui, "在本机核对，不下单、不上传。");
+                });
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            hint(ui, format!("保存到   {}", self.config.output.display()));
+            if self.config.output.is_dir() && ui.small_button("打开文件夹").clicked() {
+                self.reveal(self.config.output.clone());
+            }
+        });
+        if let Some(recent) = self
+            .history
+            .iter()
+            .find(|j| j.state == State::Saved)
+            .cloned()
+        {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!(
+                    "最近保存   {}   ·   {}",
+                    recent.kind.label(),
+                    recent.detail
+                ));
+                if ui.button("显示文件").clicked() {
+                    self.reveal(recent.path)
                 }
             });
-            ui.add_space(8.0);
-            if self.current_job.is_some() && !self.allow_after_uncertain {
+        }
+        if k == Kind::Image {
+            self.local_image(ui);
+        }
+    }
+    fn reveal(&mut self, path: PathBuf) {
+        if crate::config::local_path(&path).is_err() || !path.exists() {
+            self.error("未找到本机文件或目录。");
+            return;
+        }
+        let mut cmd = Command::new("explorer.exe");
+        if path.is_file() {
+            cmd.arg("/select,");
+        }
+        if cmd.arg(path).spawn().is_err() {
+            self.error("无法打开资源管理器。")
+        }
+    }
+    fn local_image(&mut self, ui: &mut egui::Ui) {
+        card().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("本地验图").size(17.).strong());
+                hint(ui, "PNG · JPEG · WebP    仅本机读取");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("打开已有图片").clicked()
+                        && let Some(path) = pick_image()
+                    {
+                        self.inspect(path)
+                    }
+                });
+            });
+            if let Some((path, texture, info)) = &self.thumb {
+                let path = path.clone();
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::Image::new(texture)
+                            .max_width(230.)
+                            .max_height(156.)
+                            .maintain_aspect_ratio(true),
+                    );
+                    ui.vertical(|ui| {
+                        ui.label(path.file_name().unwrap_or_default().to_string_lossy());
+                        ui.label(info);
+                    });
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("显示文件").clicked() {
+                        self.reveal(path.clone())
+                    }
+                    if ui.button("复制路径").clicked() {
+                        ui.ctx().copy_text(path.display().to_string());
+                    }
+                    if ui.button("关闭预览").clicked() {
+                        self.thumb = None;
+                    }
+                });
+            }
+        });
+    }
+    fn channels(&mut self, ui: &mut egui::Ui) {
+        if self.config.official {
+            note(
+                ui,
+                false,
+                "已切到 Koda 官方。切回个人渠道后才能使用以下配置。",
+            );
+        }
+        ui.horizontal_wrapped(|ui| {
+            for k in Kind::ALL {
+                ui.selectable_value(&mut self.editing, k, k.label());
+            }
+        });
+        let k = self.editing;
+        let idx = k.index();
+        let changed_before = self.config.clone();
+        card().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.heading(k.label());
+                let l = &mut self.config.lanes[idx];
+                let mut p = l.provider;
+                egui::ComboBox::from_id_salt(("provider", idx))
+                    .width(155.)
+                    .selected_text(p.label())
+                    .show_ui(ui, |ui| {
+                        for &v in k.providers() {
+                            ui.selectable_value(&mut p, v, v.label());
+                        }
+                    });
+                if l.provider != p {
+                    l.select(k, p);
+                    // 切换服务时清空旧服务的规格与上传选择。只保留用户输入的文字。
+                    let text = std::mem::take(&mut self.drafts[idx].text);
+                    self.drafts[idx] = Input::new(k);
+                    self.drafts[idx].text = text;
+                }
+                if matches!(k, Kind::Video | Kind::Speech | Kind::Music) {
+                    ui.colored_label(WARN, "待配置验证");
+                }
+            });
+            let p = self.config.lane(k).provider;
+            let label = match p {
+                Provider::Magpie if matches!(k, Kind::Image | Kind::Video) => {
+                    "经本机 Magpie 媒体 MCP 路由。可读取实时目录，无需额外填写密钥。"
+                }
+                Provider::Magpie => "访问本机喜鹊的兼容接口，须确认该端口和能力已经开放。",
+                Provider::Official => "此类素材交给 Koda 原生工具，按官方提示审批费用。",
+                Provider::Disabled => "已停用。其他通道仍可单独使用。",
+                Provider::Assistant => "由当前助手阅读已授权的画面。助手本身可能计费。",
+                Provider::Compatible if k == Kind::Music => {
+                    "仅适配 MiniMax music_generation 的纯音乐协议。请填写已获权限的服务地址与模型。"
+                }
+                Provider::Compatible => {
+                    "填写 OpenAI 兼容的根地址，通常以 /v1 结尾。不要填具体操作路径。"
+                }
+                Provider::PureAi => "直连 PureAI，使用独立密钥。通过喜鹊调用请选择 Magpie。",
+                Provider::Agnes if k == Kind::Video => {
+                    "Agnes 2.5 Flash 仅文生视频。需要本机首帧时请选择 Magpie。"
+                }
+                Provider::Agnes => "使用 Agnes 接口。图片采用 2K 档，可指定画幅。",
+            };
+            hint(ui, label);
+            if !external(p) {
+                return;
+            }
+            let l = &mut self.config.lanes[idx];
+            field(ui, "模型 ID", &mut l.model, false, "填写模型 ID 或读取目录");
+            if k == Kind::Speech {
+                field(ui, "音色 ID", &mut l.voice, false, "渠道提供的普通音色");
+            }
+            let pair = match p {
+                Provider::PureAi => Some((&mut self.config.pure_base, &mut self.config.pure)),
+                Provider::Agnes => Some((&mut self.config.agnes_base, &mut self.config.agnes)),
+                Provider::Compatible => Some((&mut l.base, &mut l.key)),
+                _ => None,
+            };
+            if let Some((base, key)) = pair {
+                field(ui, "根地址", base, false, "https://…/v1");
+                field(ui, "密钥", key, true, "仅在本机填写");
+                hint(
+                    ui,
+                    "更换地址前请先清空旧密钥并保存。密钥不会进入 MCP 消息。",
+                );
+            } else if p == Provider::Magpie && matches!(k, Kind::Speech | Kind::Describe) {
+                ui.horizontal(|ui| {
+                    ui.label("本机端口   127.0.0.1");
+                    ui.add(egui::DragValue::new(&mut self.config.magpie_port).range(1..=65535));
+                });
+            }
+            if changed_before != self.config {
+                self.invalidate();
+            }
+            ui.horizontal_wrapped(|ui| {
                 if ui
-                    .checkbox(
-                        &mut self.allow_after_uncertain,
-                        "我已在原服务商核对上一任务，允许创建新任务",
+                    .add_enabled(
+                        !self.dirty() && !self.config.official,
+                        egui::Button::new("读取模型目录"),
+                    )
+                    .on_hover_text("只读查询，使用已保存的地址与授权。")
+                    .clicked()
+                {
+                    self.fetch(k)
+                }
+                let list = &self.catalog[idx];
+                if !list.is_empty() {
+                    let selected = &mut self.config.lanes[idx].model;
+                    egui::ComboBox::from_id_salt(("catalog", idx))
+                        .width(250.)
+                        .selected_text(format!("从 {} 个模型中选择", list.len()))
+                        .show_ui(ui, |ui| {
+                            for v in list {
+                                ui.selectable_value(selected, v.clone(), v);
+                            }
+                        });
+                }
+                if self.dirty() {
+                    hint(ui, "先保存，再读取目录。");
+                }
+            });
+        });
+        card().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(RichText::new("素材输出文件夹").strong());
+            let mut path = self.config.output.display().to_string();
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        TextEdit::singleline(&mut path)
+                            .desired_width((ui.available_width() - 116.).max(180.)),
                     )
                     .changed()
                 {
-                    self.preview_ticket = None;
+                    self.config.output = PathBuf::from(&path);
                 }
-            }
-            ui.horizontal(|ui| {
-                let blocked = self.worker.is_some()
-                    || self.config.official
-                    || (self.current_job.is_some() && !self.allow_after_uncertain);
-                if ui
-                    .add_enabled(!blocked, egui::Button::new("预览参数"))
-                    .clicked()
+                if ui.button("浏览…").clicked()
+                    && let Some(p) = rfd::FileDialog::new().pick_folder()
                 {
-                    self.start_preview();
-                }
-                if self.preview_ticket.is_some() {
-                    ui.label(
-                        RichText::new("预览不会调用模型").color(Color32::from_rgb(92, 211, 158)),
-                    );
-                    if ui
-                        .add_enabled(!blocked, egui::Button::new("确认并提交本次任务…"))
-                        .clicked()
-                    {
-                        self.start_submit();
-                    }
-                }
-                if self.current_job.is_some()
-                    && ui
-                        .add_enabled(self.worker.is_none(), egui::Button::new("核对上一任务"))
-                        .clicked()
-                {
-                    self.query_current();
+                    self.config.output = p;
                 }
             });
-            ui.label(
-                RichText::new(format!("输出文件夹：{}", self.config.output.display()))
-                    .small()
-                    .weak(),
-            );
+            hint(ui, "选择本机普通目录。只写入新素材，不覆盖已有文件。");
         });
-        if let Some(job) = &self.current_job {
-            if job.state == State::Saved {
-                ui.horizontal(|ui| {
-                    ui.label(format!("素材已保存：{}", job.path.display()));
-                    if ui.button("在资源管理器中显示").clicked() {
-                        let _ = Command::new("explorer.exe")
-                            .arg(format!("/select,{}", job.path.display()))
-                            .spawn();
-                    }
-                });
-            }
+        if self.config != changed_before {
+            self.preview = None;
+            self.notice = None;
+            self.checked_previous = false;
         }
-    }
-    fn channels(&mut self, ui: &mut egui::Ui) {
-        ui.heading("渠道与安全");
-        ui.label(
-            RichText::new(
-                "密钥仅保存在当前 Windows 用户的 DPAPI 加密文件中。模型目录刷新仅发送只读查询。",
-            )
-            .color(Color32::from_rgb(164, 175, 184)),
-        );
-        ui.add_space(12.0);
-        ui.horizontal(|ui| {
-            let was_official = self.config.official;
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled(self.dirty(), primary("保存设置")).clicked() {
+                self.save()
+            }
             if ui
-                .radio_value(&mut self.config.official, false, "个人渠道")
-                .changed()
-                || ui
-                    .radio_value(&mut self.config.official, true, "Koda 官方")
-                    .changed()
-            {
-                self.dirty = true;
-                self.preview_ticket = None;
-            }
-            if was_official != self.config.official {
-                self.allow_after_uncertain = false;
-            }
-        });
-        if self.config.official {
-            callout(
-                ui,
-                false,
-                "Relay 不会访问 Koda 私有 API。选择此模式只用于记录偏好，后续生成需在 Koda 原生界面完成并按其费用提示确认。",
-            );
-        }
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.label("图片输出目录");
-            let response =
-                ui.add(TextEdit::singleline(&mut self.config.output).desired_width(450.0));
-            if response.changed() {
-                self.dirty = true;
-                self.preview_ticket = None;
-            }
-            if ui.button("选择…").clicked() {
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_directory(&self.config.output)
-                    .pick_folder()
-                {
-                    self.config.output = path;
-                    self.dirty = true;
-                    self.preview_ticket = None;
-                }
-            }
-        });
-        ui.add_space(8.0);
-        for kind in Kind::ALL {
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.heading(kind.label());
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let label = if self.models[kind.index()].is_empty() {
-                            "检查连接 / 读取模型"
-                        } else {
-                            "刷新模型目录"
-                        };
-                        if ui
-                            .add_enabled(
-                                !self.config.official && self.worker.is_none(),
-                                egui::Button::new(label),
-                            )
-                            .clicked()
-                        {
-                            self.fetch_catalog(kind);
-                        }
-                    });
-                });
-                ui.horizontal(|ui| {
-                    ui.label("渠道");
-                    let old = self.config.lane(kind).provider;
-                    let mut selected = old;
-                    egui::ComboBox::from_id_salt(("provider", kind.index()))
-                        .selected_text(old.label())
-                        .show_ui(ui, |ui| {
-                            for provider in kind.providers() {
-                                ui.selectable_value(&mut selected, *provider, provider.label());
-                            }
-                        });
-                    if selected != old {
-                        self.config.lanes[kind.index()].select(kind, selected);
-                        self.dirty = true;
-                        self.preview_ticket = None;
-                    }
-                    ui.label("模型 ID");
-                    let model = &mut self.config.lanes[kind.index()].model;
-                    if ui
-                        .add(
-                            TextEdit::singleline(model)
-                                .desired_width(280.0)
-                                .hint_text("从目录选择或手动填写"),
-                        )
-                        .changed()
-                    {
-                        self.dirty = true;
-                        self.preview_ticket = None;
-                    }
-                });
-                let provider = self.config.lane(kind).provider;
-                if provider == Provider::PureAi {
-                    ui.horizontal(|ui| {
-                        ui.label("PureAI API 根地址");
-                        if ui
-                            .add(
-                                TextEdit::singleline(&mut self.config.pure_base)
-                                    .desired_width(380.0),
-                            )
-                            .changed()
-                        {
-                            self.dirty = true;
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("PureAI 密钥");
-                        if ui
-                            .add(
-                                TextEdit::singleline(&mut self.config.pure)
-                                    .password(true)
-                                    .desired_width(380.0)
-                                    .hint_text("粘贴到本机面板，不要发到聊天"),
-                            )
-                            .changed()
-                        {
-                            self.dirty = true;
-                        }
-                    });
-                } else if provider == Provider::Agnes {
-                    ui.horizontal(|ui| {
-                        ui.label("Agnes API 根地址");
-                        if ui
-                            .add(
-                                TextEdit::singleline(&mut self.config.agnes_base)
-                                    .desired_width(380.0),
-                            )
-                            .changed()
-                        {
-                            self.dirty = true;
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Agnes 密钥");
-                        if ui
-                            .add(
-                                TextEdit::singleline(&mut self.config.agnes)
-                                    .password(true)
-                                    .desired_width(380.0)
-                                    .hint_text("粘贴到本机面板，不要发到聊天"),
-                            )
-                            .changed()
-                        {
-                            self.dirty = true;
-                        }
-                    });
-                } else if provider == Provider::Compatible {
-                    ui.horizontal(|ui| {
-                        ui.label("兼容 API 根地址");
-                        if ui
-                            .add(
-                                TextEdit::singleline(&mut self.config.lanes[kind.index()].base)
-                                    .desired_width(380.0),
-                            )
-                            .changed()
-                        {
-                            self.dirty = true;
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("兼容接口密钥");
-                        if ui
-                            .add(
-                                TextEdit::singleline(&mut self.config.lanes[kind.index()].key)
-                                    .password(true)
-                                    .desired_width(380.0)
-                                    .hint_text("粘贴到本机面板"),
-                            )
-                            .changed()
-                        {
-                            self.dirty = true;
-                        }
-                    });
-                } else if provider == Provider::Magpie {
-                    ui.label(
-                        RichText::new(if matches!(kind, Kind::Image | Kind::Video) {
-                            "通过 Magpie 本机媒体 MCP 查询目录。不会改动 Magpie 配置。"
-                        } else {
-                            "通过本机回环地址访问已配置的 Magpie 服务。"
-                        })
-                        .small()
-                        .weak(),
-                    );
-                } else if provider == Provider::Assistant {
-                    ui.label(
-                        RichText::new("由当前助手处理已授权提供的图片，不会额外调用云端描述接口。")
-                            .small()
-                            .weak(),
-                    );
+                .button(if self.dirty() {
+                    "撤销更改"
                 } else {
-                    ui.label(
-                        RichText::new("通道已停用。选择并保存渠道后才能提交。")
-                            .small()
-                            .weak(),
-                    );
-                }
-                if kind == Kind::Speech {
-                    ui.horizontal(|ui| {
-                        ui.label("音色 ID");
-                        if ui
-                            .add(
-                                TextEdit::singleline(&mut self.config.lanes[kind.index()].voice)
-                                    .desired_width(280.0),
-                            )
-                            .changed()
-                        {
-                            self.dirty = true;
-                        }
-                    });
-                }
-                if !self.models[kind.index()].is_empty() {
-                    ui.horizontal(|ui| {
-                        ui.label("目录");
-                        egui::ComboBox::from_id_salt(("model-catalog", kind.index()))
-                            .selected_text("选择已发现的模型")
-                            .show_ui(ui, |ui| {
-                                for model in &self.models[kind.index()] {
-                                    if ui
-                                        .selectable_label(
-                                            self.config.lane(kind).model == *model,
-                                            model,
-                                        )
-                                        .clicked()
-                                    {
-                                        self.config.lanes[kind.index()].model = model.clone();
-                                        self.dirty = true;
-                                        self.preview_ticket = None;
-                                    }
-                                }
-                            });
-                        if !self.models[kind.index()].contains(&self.config.lane(kind).model) {
-                            ui.label(
-                                RichText::new("当前 ID 不在最近一次目录结果中")
-                                    .color(Color32::YELLOW)
-                                    .small(),
-                            );
-                        }
-                    });
-                }
-            });
-            ui.add_space(6.0);
-        }
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(
-                    self.dirty && self.worker.is_none(),
-                    egui::Button::new("保存加密设置"),
-                )
+                    "重新加载"
+                })
                 .clicked()
             {
-                self.save_config();
+                self.reload()
             }
-            if ui
-                .add_enabled(self.dirty, egui::Button::new("放弃未保存更改"))
-                .clicked()
-            {
-                match self.store.load() {
-                    Ok(config) => {
-                        self.config = config;
-                        self.dirty = false;
-                        self.preview_ticket = None;
-                        self.notice = Some((true, "已重新读取本机设置。".into()));
-                    }
-                    Err(e) => self.notice = Some((false, e.to_string())),
-                }
-            }
+            hint(ui, "当前 Windows 用户  /  DPAPI 加密");
         });
-        if let Some((good, message)) = &self.notice {
-            ui.add_space(6.0);
-            callout(ui, *good, message);
-        }
     }
     fn history_page(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.heading("本机任务");
-            if ui.button("刷新列表").clicked() {
-                self.history = task::history(&self.store).unwrap_or_default();
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("刷新记录").clicked() {
+                self.refresh_history()
             }
+            hint(ui, "查询沿用原任务号。记录不包含提示词和密钥。");
         });
-        ui.label(
-            RichText::new("不保存提示词、密钥或远端下载链接。未完成任务应核对原服务商记录。")
-                .small()
-                .weak(),
-        );
-        ui.add_space(10.0);
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            if self.history.is_empty() {
-                ui.label("暂无任务记录。");
-            }
-            for job in &self.history {
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(job.kind.label()).strong());
-                        ui.label(job.state.label());
-                        ui.label(job.provider.label());
-                        ui.label(&job.model);
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if job.state == State::Saved {
-                                if ui.button("显示文件").clicked() {
-                                    let _ = Command::new("explorer.exe")
-                                        .arg(format!("/select,{}", job.path.display()))
-                                        .spawn();
-                                }
-                            } else if ui
-                                .add_enabled(self.worker.is_none(), egui::Button::new("核对任务"))
-                                .clicked()
-                            {
-                                self.current_job = Some(job.clone());
-                                self.query_current();
-                            }
-                        });
-                    });
-                    ui.label(format!(
-                        "{} · {}",
-                        job.created.format("%Y-%m-%d %H:%M:%S"),
-                        job.detail
-                    ));
-                    ui.label(
-                        RichText::new(format!("任务号 {}", job.ticket))
-                            .small()
-                            .weak(),
+        if self.history.is_empty() {
+            card().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.heading("还没有任务");
+                hint(
+                    ui,
+                    "确认提交后，这里会显示进度、文件路径和回执。仅预览不会创建订单。",
+                );
+            });
+        }
+        for i in 0..self.history.len() {
+            let j = self.history[i].clone();
+            card().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(
+                        if j.state == State::Saved { MINT } else { WARN },
+                        j.state.label(),
                     );
+                    ui.label(format!(
+                        "{}    /    {}    /    {}",
+                        j.kind.label(),
+                        j.provider.label(),
+                        j.model
+                    ));
+                    hint(ui, j.created.format("%Y-%m-%d %H:%M").to_string());
                 });
-            }
-        });
-        if let Some((good, message)) = &self.notice {
-            ui.add_space(8.0);
-            callout(ui, *good, message);
+                ui.label(&j.detail);
+                hint(ui, format!("{}    ·    {}", j.spec, j.ticket));
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("复制任务号").clicked() {
+                        ui.ctx().copy_text(j.ticket.to_string());
+                    }
+                    if j.state == State::Saved {
+                        if j.path.is_file() {
+                            if ui.button("显示文件").clicked() {
+                                self.reveal(j.path.clone())
+                            }
+                            if ui.button("复制路径").clicked() {
+                                ui.ctx().copy_text(j.path.display().to_string())
+                            }
+                            if j.kind == Kind::Image && ui.button("预览图片").clicked() {
+                                self.kind = Kind::Image;
+                                self.navigate(Page::Home);
+                                self.inspect(j.path.clone());
+                            }
+                        } else {
+                            ui.colored_label(WARN, "文件已移走或不可用");
+                        }
+                    } else if ui
+                        .add_enabled(!self.dirty(), egui::Button::new("查询原任务"))
+                        .clicked()
+                    {
+                        self.query(j.ticket)
+                    }
+                });
+            });
         }
     }
     fn help(&mut self, ui: &mut egui::Ui) {
-        ui.heading("说明与边界");
-        ui.add_space(8.0);
+        card().show(ui,|ui|{
+            ui.set_min_width(ui.available_width());
+            ui.heading("在 Koda 使用");
+            ui.label("通过「自定义」导入随包的 koda-relay 技能，并添加本机命令连接器。已经连接时无需重复安装。");
+            if let Ok(exe)=std::env::current_exe(){
+                let cli=exe.with_file_name("koda-relay.exe");
+                ui.label(egui::RichText::new(cli.display().to_string()).color(MINT));
+                ui.horizontal_wrapped(|ui|{
+                    if ui.add_enabled(cli.is_file(),egui::Button::new("复制程序路径")).clicked(){ui.ctx().copy_text(cli.display().to_string())}
+                    if ui.button("复制参数").clicked(){ui.ctx().copy_text("--mcp".into());}
+                    if ui.button("复制检查指令").clicked(){ui.ctx().copy_text("使用 koda-relay，读取渠道并仅预览一张图片的参数。禁止提交、上传和切换到官方。".into());}
+                });
+                hint(ui,"类型选本机命令，参数单独填 --mcp。Koda 的连接检查应列出随包文档中的工具。");
+            }
+        });
         for (title, body) in [
             (
-                "工作方式",
-                "Koda Relay 是单独的本机 Rust 桌面程序和 MCP 服务。它不注入 Koda 进程，不修改 Koda 私有 API，也不更改 Magpie 配置。Koda 可通过随包提供的 MCP/Skill 调用已选渠道。",
+                "个人渠道",
+                "在渠道设置中选择 Magpie，图片模型填 pureai/gpt-image-2。先读取模型目录，再返回创作台输入提示词并预览。保存的图片可拖入 Koda。",
             ),
             (
-                "费用控制",
-                "读取模型目录与预览不会调用生成。每笔生成在界面再次确认。请求超时会标记为需核对，不自动重试、不切换到官方渠道。生成费用以服务商实际账单为准。",
+                "费用与切换",
+                "预览有效 15 分钟。提交前请核对渠道、模型和参考图。个人渠道失败时停止。官方模式只暂停个人渠道，Koda 原生按钮与后台任务仍可能扣积分。",
             ),
             (
-                "图片能力",
-                "当前先配置并验证图片通道。PureAI 可直接填写兼容接口，也可通过 Magpie 选择其媒体模型。视频与语音配置项保留，未配置时保持停用。",
+                "超时和中断",
+                "先核对任务记录及服务商账单。只查询原任务号，不要再次下单。切换模式不会取消已提交的订单。",
             ),
             (
-                "数据保护",
-                "密钥由 Windows DPAPI 加密后保存在当前用户的 LocalAppData。任务历史不写入提示词或密钥。输出素材仅写到设置的本机文件夹。",
-            ),
-            (
-                "诊断",
-                "连接测试使用只读模型目录查询。若服务不支持 /models，可手动填写准确模型 ID。接口地址必须是 HTTPS 公共域名，Magpie 媒体 MCP 走其本机 stdio 连接。",
+                "隐私",
+                "本地加密设置只供当前 Windows 用户使用。任务记录保留时间、模型、规格、状态、编号与路径。已确认的生成会把相应内容发给所选渠道。",
             ),
         ] {
-            egui::Frame::group(ui.style()).show(ui, |ui| {
+            card().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.heading(title);
-                ui.label(body);
+                hint(ui, body);
             });
-            ui.add_space(6.0);
         }
     }
 }
+fn external(p: Provider) -> bool {
+    !matches!(
+        p,
+        Provider::Official | Provider::Assistant | Provider::Disabled
+    )
+}
+fn pick_image() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .add_filter("图片", &["png", "jpg", "jpeg", "webp"])
+        .pick_file()
+}
+fn field(ui: &mut egui::Ui, name: &str, v: &mut String, password: bool, help: &str) {
+    ui.push_id(name, |ui| {
+        ui.horizontal(|ui| {
+            ui.add_sized([78., 30.], egui::Label::new(name));
+            ui.add(
+                TextEdit::singleline(v)
+                    .password(password)
+                    .hint_text(help)
+                    .desired_width(f32::INFINITY),
+            );
+        })
+    });
+}
+fn choose(ui: &mut egui::Ui, label: &str, value: &mut String, items: &[&str]) {
+    let show = |v: &str| {
+        if v.is_empty() {
+            "默认".into()
+        } else {
+            v.to_string()
+        }
+    };
+    egui::ComboBox::from_id_salt(label)
+        .selected_text(format!("{label}   {}", show(value)))
+        .show_ui(ui, |ui| {
+            for &item in items {
+                ui.selectable_value(value, item.into(), show(item));
+            }
+        });
+}
 impl eframe::App for RelayApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_worker();
-        if self.worker.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(120));
+        self.poll(ctx);
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.confirm_close
+            && (self.worker.is_some() || self.dirty())
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            let msg = if self.worker.is_some() {
+                "仍有操作进行中。关闭窗口不会撤销已经提交的订单，之后请先核对原任务。确定关闭？"
+            } else {
+                "未保存的设置会被放弃。确定关闭？"
+            };
+            if rfd::MessageDialog::new()
+                .set_title("关闭 Koda Relay")
+                .set_description(msg)
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .show()
+                == rfd::MessageDialogResult::Yes
+            {
+                self.confirm_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
         }
-        egui::SidePanel::left("relay-navigation")
-            .exact_width(206.0)
+        egui::SidePanel::left("sidebar")
+            .resizable(false)
+            .exact_width(182.)
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(15, 18, 22))
-                    .inner_margin(16.0),
+                    .fill(Color32::from_rgb(12, 15, 20))
+                    .inner_margin(16),
             )
             .show(ctx, |ui| {
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new("KODA")
-                        .size(12.0)
-                        .strong()
-                        .color(Color32::from_rgb(92, 211, 158)),
-                );
-                ui.label(RichText::new("RELAY").size(26.0).strong());
-                ui.add_space(20.0);
-                for (page, text) in [
-                    (Page::Home, "工作台"),
-                    (Page::Channels, "渠道设置"),
-                    (Page::History, "任务历史"),
-                    (Page::Help, "说明"),
-                ] {
-                    if ui.selectable_label(self.page == page, text).clicked() {
-                        self.page = page;
-                    }
-                    ui.add_space(3.0);
-                }
-                ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
-                    ui.separator();
-                    ui.label(RichText::new("本机运行 · 无常驻服务").small().weak());
-                    ui.label(
-                        RichText::new(format!("版本 {}", env!("CARGO_PKG_VERSION")))
-                            .small()
-                            .weak(),
-                    );
-                });
+                self.sidebar(ui);
             });
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(25, 18)))
+            .frame(
+                egui::Frame::new()
+                    .fill(BG)
+                    .inner_margin(egui::Margin::symmetric(24, 19)),
+            )
             .show(ctx, |ui| {
-                self.topbar(ui);
+                self.header(ui);
+                ui.add_space(2.);
                 egui::ScrollArea::vertical()
+                    .id_salt(self.page as usize)
                     .auto_shrink([false, false])
-                    .show(ui, |ui| match self.page {
-                        Page::Home => self.home(ui),
-                        Page::Channels => self.channels(ui),
-                        Page::History => self.history_page(ui),
-                        Page::Help => self.help(ui),
+                    .show(ui, |ui| {
+                        ui.add_enabled_ui(self.worker.is_none(), |ui| match self.page {
+                            Page::Home => self.home(ui),
+                            Page::Channels => self.channels(ui),
+                            Page::History => self.history_page(ui),
+                            Page::Help => self.help(ui),
+                        });
                     });
             });
     }
 }
-
-fn callout(ui: &mut egui::Ui, good: bool, text: &str) {
-    let color = if good {
-        Color32::from_rgb(31, 84, 68)
-    } else {
-        Color32::from_rgb(92, 57, 34)
-    };
-    egui::Frame::new()
-        .fill(color)
-        .inner_margin(egui::Margin::symmetric(11, 9))
-        .show(ui, |ui| {
-            ui.label(text);
-        });
-}
-fn confirm_submission(config: &Config, input: &Input) -> bool {
-    let message = format!(
-        "本次可能产生服务商费用。只提交这一笔吗？\n\n类型：{}\n渠道：{}\n模型：{}\n参数：{}\n参考图：{}\n输出：{}\n\n提示词不会放入任务历史。取消不会发出请求。",
-        input.kind.label(),
-        config.active(input.kind).label(),
-        config.lane(input.kind).model,
-        input.spec(config),
-        input
-            .image
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "无".into()),
-        config.output.display()
-    );
-    let wide = |text: &str| text.encode_utf16().chain([0u16]).collect::<Vec<_>>();
-    let title = wide("Koda Relay · 最终费用确认");
-    let body = wide(&message);
-    // SAFETY: both buffers remain alive for the synchronous Windows message box.
-    unsafe {
-        MessageBoxW(
-            std::ptr::null_mut(),
-            body.as_ptr(),
-            title.as_ptr(),
-            MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST,
-        ) == IDYES
+fn icon() -> egui::IconData {
+    let mut rgba = Vec::with_capacity(64 * 64 * 4);
+    for y in 0_i32..64 {
+        for x in 0_i32..64 {
+            let transparent = (x - 32).abs().saturating_sub(19).max(0).pow(2)
+                + (y - 32).abs().saturating_sub(19).max(0).pow(2)
+                > 13 * 13;
+            let triangle = (y - 32).abs() <= 17
+                && [27, 45]
+                    .iter()
+                    .any(|&center| (x - center + (y - 32).abs()).abs() <= 3);
+            rgba.extend_from_slice(&if transparent {
+                [0; 4]
+            } else if triangle {
+                INK.to_array()
+            } else {
+                MINT.to_array()
+            });
+        }
+    }
+    egui::IconData {
+        rgba,
+        width: 64,
+        height: 64,
     }
 }
-
 pub fn launch() -> Result<()> {
     let store = Store::current()?;
     let config = store.load()?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1140.0, 800.0])
-            .with_min_inner_size([920.0, 660.0])
-            .with_title("Koda Relay"),
+            .with_title("Koda Relay")
+            .with_icon(icon())
+            .with_inner_size([1080., 740.])
+            .with_min_inner_size([830., 540.]),
+        persist_window: false,
         ..Default::default()
     };
     eframe::run_native(
@@ -981,3 +1160,8 @@ pub fn launch() -> Result<()> {
     .map_err(|e| anyhow::anyhow!(e.to_string()))
     .context("本机面板启动失败")
 }
+
+// 仅用于 debug 示例。读取的是内存中的演示配置，不访问用户的历史或密钥。
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub mod acceptance;

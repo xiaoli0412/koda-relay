@@ -24,15 +24,23 @@ pub enum Kind {
     Video,
     Speech,
     Describe,
+    Music,
 }
 impl Kind {
-    pub const ALL: [Self; 4] = [Self::Image, Self::Video, Self::Speech, Self::Describe];
+    pub const ALL: [Self; 5] = [
+        Self::Image,
+        Self::Video,
+        Self::Speech,
+        Self::Describe,
+        Self::Music,
+    ];
     pub fn label(self) -> &'static str {
         match self {
             Self::Image => "图片",
             Self::Video => "视频",
             Self::Speech => "配音",
             Self::Describe => "画面描述",
+            Self::Music => "纯音乐",
         }
     }
     pub fn index(self) -> usize {
@@ -44,6 +52,7 @@ impl Kind {
             Self::Image => &[Magpie, PureAi, Agnes, Compatible, Official, Disabled],
             Self::Video => &[Magpie, Agnes, Official, Disabled],
             Self::Speech => &[Compatible, Magpie, Official, Disabled],
+            Self::Music => &[Compatible, Official, Disabled],
             Self::Describe => &[
                 Assistant, Magpie, PureAi, Agnes, Compatible, Official, Disabled,
             ],
@@ -74,7 +83,7 @@ impl Provider {
         }
     }
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Lane {
     pub provider: Provider,
     pub model: String,
@@ -122,16 +131,29 @@ pub fn default_model(k: Kind, p: Provider) -> &'static str {
         (Kind::Image, Provider::Agnes) => "agnes-image-2.5-flash",
         (Kind::Video, Provider::Agnes) => "agnes-video-2.5-flash",
         (Kind::Video, Provider::Magpie) => "minimax-code/MiniMax-H3",
+        (Kind::Music, Provider::Compatible) => "music-3.0",
         _ => "",
     }
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+// 旧版配置没有配乐项。只补一条停用的通道，保留原来四项的顺序和密钥。
+fn read_lanes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[Lane; 5], D::Error> {
+    let mut lanes = Vec::<Lane>::deserialize(d)?;
+    if lanes.len() == 4 {
+        lanes.push(Lane::new(Kind::Music, Provider::Disabled));
+    }
+    lanes
+        .try_into()
+        .map_err(|_| serde::de::Error::custom("通道数量不匹配"))
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct Config {
     pub schema: u8,
     pub revision: u64,
     pub official: bool,
-    pub lanes: [Lane; 4],
+    #[serde(deserialize_with = "read_lanes")]
+    pub lanes: [Lane; 5],
     pub output: PathBuf,
     pub pure: String,
     pub agnes: String,
@@ -174,6 +196,7 @@ impl Config {
                 Lane::new(Kind::Video, Disabled),
                 Lane::new(Kind::Speech, Disabled),
                 Lane::new(Kind::Describe, Assistant),
+                Lane::new(Kind::Music, Disabled),
             ],
         }
     }
@@ -220,7 +243,6 @@ impl Config {
             Provider::Compatible => validate_base(&lane.base)?,
             Provider::Magpie => ensure!(self.magpie_port != 0, "请检查喜鹊端口。"),
             Provider::PureAi | Provider::Agnes => validate_base(&self.endpoint(k))?,
-            _ => {}
         }
         ensure!(
             !lane.model.trim().is_empty()
@@ -230,33 +252,72 @@ impl Config {
         );
         if k == Kind::Speech {
             ensure!(
-                !lane.voice.trim().is_empty() && !lane.voice.contains(char::is_control),
+                !lane.voice.trim().is_empty()
+                    && lane.voice.len() <= 200
+                    && !lane.voice.contains(char::is_control),
                 "请先填写音色 ID。"
             );
         }
         if p != Provider::Magpie {
             ensure!(
-                !self.key(k).is_empty(),
+                !self.key(k).is_empty() && self.key(k).bytes().all(|b| b.is_ascii_graphic()),
                 "请在本机面板填写 {} 的密钥。",
                 p.label()
             );
         }
-        ensure!(
-            self.output.is_absolute() && !self.output.to_string_lossy().starts_with(r"\\"),
-            "请选择本机的输出文件夹。"
-        );
+        local_path(&self.output)?;
         Ok(())
     }
 }
+
+/// 仅接受本机普通盘符路径。对不存在的输出目录，检查已有的每一级父目录。
+/// Windows 目录联接、重解析点、ADS 和设备路径都不能作为隐式的网络或磁盘入口。
+pub fn local_path(path: &Path) -> Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    let s = path.to_str().context("路径编码无效")?;
+    let bytes = s.as_bytes();
+    ensure!(
+        path.is_absolute()
+            && bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && !s[2..].contains([':', '\0'])
+            && !s.contains(char::is_control)
+            && !path
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir)),
+        "请选择本机绝对路径，不支持共享、设备路径或上级目录。"
+    );
+    let drive = [bytes[0] as u16, b':' as u16, b'\\' as u16, 0];
+    // SAFETY: drive is a NUL-terminated UTF-16 drive root, valid for this call.
+    let ty = unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(drive.as_ptr()) };
+    ensure!(matches!(ty, 2 | 3 | 6), "请选择本机固定磁盘或可移动磁盘。");
+    for part in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        match fs::symlink_metadata(part) {
+            Ok(m) => ensure!(
+                m.file_attributes() & 0x400 == 0,
+                "路径包含重解析点，请改用普通本机目录。"
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(e).context("无法检查本机路径"),
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_base(base: &str) -> Result<()> {
     let u = reqwest::Url::parse(base.trim()).context("请填写完整的 HTTPS 接口根地址")?;
     ensure!(
         u.scheme() == "https"
+            && !base.contains(char::is_control)
+            && !base.contains('\\')
             && u.username().is_empty()
             && u.password().is_none()
             && u.query().is_none()
             && u.fragment().is_none()
-            && u.host_str().is_some_and(|h| h.contains('.')
+            && u.domain().is_some_and(|h| h.contains('.')
+                && !h.ends_with('.')
+                && !h.ends_with(".localhost")
                 && h.parse::<std::net::IpAddr>().is_err()
                 && !h.ends_with(".local")),
         "自定义接口需使用 HTTPS 域名，不含账号、密钥或查询参数。"
@@ -306,6 +367,13 @@ impl Store {
         fs2::FileExt::try_lock_exclusive(&file).context("另一个操作尚未完成，请查看原任务。")?;
         Ok(file)
     }
+    pub fn ensure_current(&self, config: &Config) -> Result<()> {
+        ensure!(
+            self.load()? == *config,
+            "设置尚未保存或已在另一个窗口更改。保存或重新加载后再试。"
+        );
+        Ok(())
+    }
     pub fn save(&self, cfg: &mut Config) -> Result<()> {
         let _guard = self.lock("prefs")?;
         let current = self.load()?;
@@ -313,11 +381,30 @@ impl Store {
             current.revision == cfg.revision,
             "设置已在其他窗口更改，请重新加载。"
         );
+        local_path(&cfg.output)?;
+        ensure!(!cfg.output.is_file(), "素材输出位置必须是文件夹。");
+        ensure!(
+            cfg.schema == 1 && cfg.magpie_port != 0,
+            "设置版本或端口无效。"
+        );
+        for (old_base, base, old_key, key) in [
+            (&current.pure_base, &cfg.pure_base, &current.pure, &cfg.pure),
+            (
+                &current.agnes_base,
+                &cfg.agnes_base,
+                &current.agnes,
+                &cfg.agnes,
+            ),
+        ] {
+            require_fresh_key(old_base, base, old_key, key)?;
+        }
         for k in Kind::ALL {
             let (old, new) = (current.lane(k), cfg.lane(k));
-            if old.base != new.base && !old.key.is_empty() && new.key == old.key {
-                bail!("更换服务地址后请先移除旧密钥，保存后再填写新密钥。")
-            }
+            ensure!(
+                k.providers().contains(&new.provider),
+                "渠道不支持所选类型。"
+            );
+            require_fresh_key(&old.base, &new.base, &old.key, &new.key)?;
             if !new.base.trim().is_empty() {
                 validate_base(&new.base)?
             }
@@ -325,12 +412,21 @@ impl Store {
         validate_base(&cfg.pure_base)?;
         validate_base(&cfg.agnes_base)?;
         let mut next = cfg.clone();
-        next.revision += 1;
+        next.revision = next.revision.checked_add(1).context("配置版本已达上限")?;
         let plain = Zeroizing::new(serde_json::to_vec(&next)?);
         atomic(&self.file(), &dpapi(&plain, true)?)?;
         cfg.revision = next.revision;
         Ok(())
     }
+}
+fn require_fresh_key(old_base: &str, base: &str, old_key: &str, key: &str) -> Result<()> {
+    ensure!(
+        old_base.trim().trim_end_matches('/') == base.trim().trim_end_matches('/')
+            || old_key.trim().is_empty()
+            || key.trim() != old_key.trim(),
+        "地址已变更。请清空原密钥并保存，再为新地址填写密钥。"
+    );
+    Ok(())
 }
 pub fn atomic(path: &Path, data: &[u8]) -> Result<()> {
     let dir = path.parent().context("无效的本机路径")?;
@@ -425,9 +521,72 @@ mod tests {
             "https://user:pw@example.com",
             "https://example.test/?token=bad",
             "https://127.0.0.1:77",
+            "https://[::1]",
+            "https://foo.localhost/v1",
+            "https://internal.local./v1",
         ] {
             assert!(validate_base(url).is_err());
         }
         assert!(validate_base("https://example.org/v1").is_ok())
+    }
+    #[test]
+    fn previous_providers_are_preserved_and_music_is_off() {
+        let c = Config::defaults(std::env::temp_dir());
+        let mut value = serde_json::to_value(&c).unwrap();
+        value["lanes"].as_array_mut().unwrap().pop();
+        let restored: Config = serde_json::from_value(value).unwrap();
+        assert!(c == restored);
+    }
+    #[test]
+    fn rotating_endpoint_never_reuses_keys() {
+        let d = tempfile::tempdir().unwrap();
+        let s = Store {
+            root: d.path().into(),
+            output: d.path().into(),
+        };
+        let mut c = s.load().unwrap();
+        c.pure = "fictional-key".into();
+        c.agnes = c.pure.clone();
+        c.lanes[0].base = "https://example.org/v1".into();
+        c.lanes[0].key = c.pure.clone();
+        s.save(&mut c).unwrap();
+        for n in 0..3 {
+            let mut edited = c.clone();
+            let target = "https://new.example.org/v1".to_string();
+            match n {
+                0 => edited.pure_base = target,
+                1 => edited.agnes_base = target,
+                _ => edited.lanes[0].base = target,
+            }
+            assert!(s.save(&mut edited).is_err());
+        }
+        assert!(s.load().unwrap() == c);
+    }
+    #[test]
+    fn config_parse_failure_preserves_bytes() {
+        let d = tempfile::tempdir().unwrap();
+        let s = Store {
+            root: d.path().into(),
+            output: d.path().into(),
+        };
+        let mut c = s.load().unwrap();
+        fs::write(s.file(), b"damaged").unwrap();
+        assert!(s.load().is_err());
+        assert!(s.save(&mut c).is_err());
+        assert_eq!(fs::read(s.file()).unwrap(), b"damaged");
+    }
+    #[test]
+    fn path_rejects_device_share_and_stream() {
+        for p in [
+            r"\\server\share\x",
+            r"\\?\C:\doc",
+            r"\\.\PhysicalDrive0",
+            r"C:\a:ads",
+            r"C:\a\..\b",
+            "./output",
+            "//host/x",
+        ] {
+            assert!(local_path(Path::new(p)).is_err(), "{p}");
+        }
     }
 }

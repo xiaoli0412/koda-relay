@@ -48,7 +48,16 @@ fn get_bytes(resp: reqwest::Result<Response>, limit: u64) -> Result<Vec<u8>> {
 pub fn catalog(c: &Config, k: Kind) -> Result<Vec<String>> {
     let provider = c.active(k);
     let base = c.endpoint(k);
-    validate_base(&base)?;
+    match provider {
+        Provider::Magpie if matches!(k, Kind::Speech | Kind::Describe) => {
+            ensure!(c.magpie_port != 0, "请先检查本机端口。");
+        }
+        Provider::Compatible | Provider::PureAi | Provider::Agnes => {
+            validate_base(&base)?;
+            ensure!(!c.key(k).is_empty(), "请在面板中配置此服务的密钥。");
+        }
+        _ => bail!("当前通道不提供 HTTP 模型目录。"),
+    }
     let mut request = client()?.get(format!("{base}/models"));
     if !c.key(k).is_empty() {
         request = request.bearer_auth(c.key(k));
@@ -87,7 +96,10 @@ fn download(url: &str) -> Result<Vec<u8>> {
     );
     let host = u.domain().context("素材地址需要域名")?;
     ensure!(
-        host.contains('.') && !host.ends_with(".local") && !host.ends_with(".localhost"),
+        host.contains('.')
+            && !host.ends_with('.')
+            && !host.ends_with(".local")
+            && !host.ends_with(".localhost"),
         "只接收公共素材域名。"
     );
     use std::net::ToSocketAddrs;
@@ -115,9 +127,11 @@ fn download(url: &str) -> Result<Vec<u8>> {
         .resolve(host, addr)
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(180))
+        .retry(reqwest::retry::never())
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .build()?;
+        .build()
+        .context("无法打开素材下载连接")?;
     get_bytes(dl.get(u).send(), 256 * 1024 * 1024)
 }
 fn picture(i: &Input) -> Result<String> {
@@ -131,13 +145,10 @@ fn picture(i: &Input) -> Result<String> {
         STANDARD.encode(data)
     ))
 }
-pub fn submit(c: &Config, i: &Input, j: &mut Job) -> Result<()> {
+/// 将请求构造与发包分开。离线回归测试不需要任何真实凭据。
+fn payload(c: &Config, i: &Input) -> Result<(&'static str, Value)> {
     let k = i.kind;
     let l = c.lane(k);
-    let base = c.endpoint(k);
-    if l.provider != Provider::Magpie {
-        validate_base(&base)?
-    }
     let mut data = json!({"model":l.model});
     let endpoint = match k {
         Kind::Image => {
@@ -171,11 +182,23 @@ pub fn submit(c: &Config, i: &Input, j: &mut Job) -> Result<()> {
             data["size"] = json!("720P");
             data["seconds"] = json!(i.seconds.to_string());
             data["aspect_ratio"] = json!(if i.size.is_empty() { "16:9" } else { &i.size });
-            if i.image.is_some() {
-                data["first_frame"] = json!(picture(i)?);
-                data["mode"] = json!("keyframe");
-            }
+            ensure!(
+                i.image.is_none(),
+                "Agnes 首帧需要公开 URL，本机首帧请选 Magpie。"
+            );
             "videos"
+        }
+        Kind::Music => {
+            ensure!(
+                l.provider == Provider::Compatible,
+                "请配置兼容 MiniMax 音乐协议的服务。"
+            );
+            data["prompt"] = json!(i.text);
+            data["is_instrumental"] = json!(true);
+            data["stream"] = json!(false);
+            data["output_format"] = json!("url");
+            data["audio_setting"] = json!({"sample_rate":44100,"bitrate":256000,"format":"mp3"});
+            "music_generation"
         }
         Kind::Speech => {
             data["input"] = json!(i.text);
@@ -190,6 +213,21 @@ pub fn submit(c: &Config, i: &Input, j: &mut Job) -> Result<()> {
             "chat/completions"
         }
     };
+    Ok((endpoint, data))
+}
+pub(crate) fn submit(c: &Config, i: &Input, j: &mut Job) -> Result<()> {
+    let k = i.kind;
+    c.check(k)?;
+    let base = c.endpoint(k);
+    if c.active(k) != Provider::Magpie {
+        validate_base(&base)?;
+    } else {
+        ensure!(
+            matches!(k, Kind::Speech | Kind::Describe),
+            "媒体必须通过 Magpie MCP。"
+        );
+    }
+    let (endpoint, data) = payload(c, i)?;
     let mut req = client()?.post(format!("{base}/{endpoint}")).json(&data);
     if !c.key(k).is_empty() {
         req = req.bearer_auth(c.key(k))
@@ -210,11 +248,11 @@ pub fn submit(c: &Config, i: &Input, j: &mut Job) -> Result<()> {
             save_bytes(j, &image)
         }
         Kind::Video => {
-            let id = ["video_id", "task_id", "id"]
-                .into_iter()
-                .find_map(|key| v[key].as_str())
-                .context("未返回视频任务号")?;
-            ensure!(id.len() <= 256 && !id.is_empty(), "任务号异常。");
+            let id = v["video_id"].as_str().context("未返回视频任务号")?;
+            ensure!(
+                id.len() <= 256 && !id.is_empty() && !id.contains(char::is_control),
+                "任务号异常。"
+            );
             j.remote = Some(id.to_owned());
             j.state = State::Pending;
             j.detail = "已提交，稍后查询原任务。".into();
@@ -227,15 +265,26 @@ pub fn submit(c: &Config, i: &Input, j: &mut Job) -> Result<()> {
                 .context("未返回画面描述")?
                 .as_bytes(),
         ),
-        _ => bail!("不支持的响应。"),
+        Kind::Music => {
+            ensure!(
+                v["base_resp"]["status_code"].as_i64() == Some(0)
+                    && v["data"]["status"].as_i64() == Some(2),
+                "音乐服务没有返回完成状态，请核对原任务。"
+            );
+            let url = v["data"]["audio"].as_str().context("缺少音频下载地址")?;
+            save_bytes(j, &download(url)?)
+        }
+        Kind::Speech => unreachable!(),
     }
 }
 pub fn query(c: &Config, j: &Job) -> Result<()> {
     c.check(j.kind)?;
     let base = c.endpoint(j.kind);
     validate_base(&base)?;
+    // Agnes 文档将查询放在 /agnesapi，创建任务才使用 /v1/videos。
+    let query_root = base.strip_suffix("/v1").unwrap_or(&base);
     let req = client()?
-        .get(format!("{base}/agnesapi"))
+        .get(format!("{query_root}/agnesapi"))
         .bearer_auth(c.key(j.kind))
         .query(&[
             ("video_id", j.remote.as_deref().context("缺少视频任务号")?),
@@ -273,5 +322,25 @@ mod tests {
         ] {
             assert!(download(url).is_err());
         }
+    }
+    #[test]
+    fn image_requests_are_single_and_uncredentialed_in_json() {
+        let mut c = Config::defaults(std::env::temp_dir());
+        c.pure = "fake-credential".into();
+        let mut i = Input::new(Kind::Image);
+        i.text = "local contract only".into();
+        c.lanes[0].select(i.kind, Provider::PureAi);
+        let (path, data) = payload(&c, &i).unwrap();
+        assert_eq!(path, "images/generations");
+        assert_eq!(data["n"], 1);
+        assert_eq!(data["size"], "1024x1024");
+        assert_eq!(data["model"], "gpt-image-2");
+        assert!(!data.to_string().contains(&c.pure));
+        c.lanes[0].select(i.kind, Provider::Agnes);
+        i.size = "16:9".into();
+        let (_, data) = payload(&c, &i).unwrap();
+        assert_eq!(data["size"], "2K");
+        assert_eq!(data["ratio"], "16:9");
+        assert_eq!(data["extra_body"]["response_format"], "url");
     }
 }

@@ -32,6 +32,10 @@ pub fn status(s: &Store, c: &Config) -> Value {
         "magpie_installed":magpie::app_path().is_ok(),"automatic_fallback":false,"submitted":false})
 }
 pub fn open_panel() -> Result<()> {
+    anyhow::ensure!(
+        cfg!(feature = "panel"),
+        "当前构建不含桌面功能，请使用含 panel 的发布包。"
+    );
     let panel = env::current_exe()?;
     if !panel.is_file() {
         bail!("未找到当前 Koda Relay 程序。");
@@ -39,6 +43,9 @@ pub fn open_panel() -> Result<()> {
     use std::os::windows::process::CommandExt;
     Command::new(panel)
         .arg("--panel")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .creation_flags(0x08000000)
         .spawn()
         .context("面板启动失败")?;
@@ -52,7 +59,20 @@ pub fn run() -> Result<()> {
     let output = match args.as_slice() {
         ["--mcp"] | ["mcp"] => return mcp::serve(&s),
         ["status"] => status(&s, &c),
-        ["models"] => serde_json::to_value(magpie::Gateway::connect()?.catalog()?)?,
+        ["models"] => {
+            anyhow::ensure!(!c.official, "请先切回个人渠道。");
+            serde_json::to_value(magpie::Gateway::connect()?.catalog()?)?
+        }
+        ["doctor"] => {
+            let mut report = status(&s, &c);
+            if c.active(Kind::Image) == Provider::Magpie {
+                let list = magpie::Gateway::connect()?.catalog()?;
+                let selected = &c.lane(Kind::Image).model;
+                report["image_catalog"] = json!({"count":list.images.len(),"selected_found":list.images.contains(selected),
+                    "poll":list.poll,"live_generation":false});
+            }
+            report
+        }
         ["panel"] => {
             open_panel()?;
             json!({"opened":true})
@@ -68,11 +88,19 @@ pub fn run() -> Result<()> {
             task::query(&s, &c, ticket.parse().context("任务号应为 UUID")?)?.public()
         }
         ["image-check"] => task::image_check(&s, None)?,
-        ["image-check", path] => task::image_check(&s, Some(PathBuf::from(path).as_path()))?,
+        ["image-check", path] => {
+            let p = PathBuf::from(path);
+            let local = if p.is_relative() {
+                std::path::absolute(p)?
+            } else {
+                p
+            };
+            task::image_check(&s, Some(&local))?
+        }
         [v] if *v == "--version" => json!({"version":env!("CARGO_PKG_VERSION")}),
         [] | ["help"] | ["--help"] => {
             println!(
-                "Koda Relay {}\nstatus | models | panel | --mcp | history | query <ticket> | image-check [existing-image-path]\nimage-check 只读取本机已有图片，绝不发起生成请求。",
+                "Koda Relay {}\nstatus | doctor | models | panel | --mcp | history | query <ticket> | image-check [existing-image-path]\nimage-check 只读取本机已有图片，绝不发起生成请求。",
                 env!("CARGO_PKG_VERSION")
             );
             return Ok(());

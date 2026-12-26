@@ -12,6 +12,12 @@
 *.dpapi
 **/settings.json
 **/jobs/
+**/tickets/
+**/channels.dpapi
+**/image-once.json
+**/image-receipt/
+/SHA256SUMS.txt
+/package/
 **/outputs/
 .vscode/
 .idea/
